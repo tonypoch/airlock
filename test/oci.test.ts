@@ -4,11 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { startStagedRegistry } from '../src/oci-registry';
-import { ociAdapter } from '../src/oci';
+import { ociAdapter, ociDestinationKey } from '../src/oci';
 
 test('rejects a digest-only reference without touching the daemon', async () => {
   const adapter = ociAdapter({trustedGitOrigins:[], trustedRegistries:[], binaries:{}, reputation:{enabled:false, privateOrigins:[]}});
   await expect(adapter({kind:'oci', source:`example.test/image@sha256:${'1'.repeat(64)}`, cwd:'/tmp'}, new AbortController().signal)).rejects.toThrow();
+});
+
+test('Docker Hub aliases use the same publication lock identity', () => {
+  expect(ociDestinationKey('alpine')).toBe('docker.io/library/alpine:latest');
+  expect(ociDestinationKey('docker.io/library/alpine:latest')).toBe('docker.io/library/alpine:latest');
+  expect(ociDestinationKey('index.docker.io/alpine:latest')).toBe('docker.io/library/alpine:latest');
+  expect(ociDestinationKey(`index.docker.io/library/alpine:latest@sha256:${'a'.repeat(64)}`)).toBe('docker.io/library/alpine:latest');
 });
 
 const digest = (data:Buffer|string) => `sha256:${createHash('sha256').update(data).digest('hex')}`;

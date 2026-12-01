@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { oci, platform as validPlatform } from './classify';
@@ -50,9 +50,14 @@ function normalize(source:string) {
   const tagged = colon > slash ? name : `${name}:latest`;
   const repo = tagged.slice(0, tagged.lastIndexOf(':'));
   const parts = repo.split('/');
-  const registry = parts.length > 1 && (parts[0] === 'localhost' || /[.:]/.test(parts[0]) || parts[0].startsWith('[')) ? parts.shift()! : 'docker.io';
+  let registry = parts.length > 1 && (parts[0] === 'localhost' || /[.:]/.test(parts[0]) || parts[0].startsWith('[')) ? parts.shift()! : 'docker.io';
+  if (registry === 'index.docker.io') registry = 'docker.io';
   if (registry === 'docker.io' && parts.length === 1) parts.unshift('library');
   return {registry, repo:`${registry}/${parts.join('/')}`, source:tagged + (pinned ? `@${pinned}` : ''), pinned};
+}
+export function ociDestinationKey(source:string) {
+  const ref = normalize(source), destination = ref.source.split('@')[0];
+  return `${ref.repo}:${destination.slice(destination.lastIndexOf(':') + 1)}`;
 }
 function verify(data:Buffer, desc:Descriptor) { if (data.length !== desc.size || digest(data) !== desc.digest) throw new IntegrityError('Descriptor mismatch'); }
 async function verifyStage(dir:string, selected:Descriptor) {
@@ -112,6 +117,8 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
     const endpoint = host ?? (Array.isArray(context) && context.length === 1 ? context[0]?.Endpoints?.docker?.Host : undefined);
     if (typeof endpoint !== 'string' || !endpoint.startsWith('unix:///') || endpoint.includes('?') || endpoint.includes('#')) throw new Error('Remote daemon unsupported');
     const socket = endpoint.slice('unix://'.length);
+    const socketInfo = await stat(await realpath(socket));
+    if (!socketInfo.isSocket()) throw new Error('Invalid daemon socket');
     pinnedHost = endpoint;
     dockerEnv.DOCKER_HOST = endpoint;
     delete dockerEnv.DOCKER_CONTEXT;
@@ -140,20 +147,42 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       for (const path of new Set(configPaths)) {
         try {
           const text = await readFile(path,'utf8');
-          if (/^\s*\[(?:\[?registry(?:\.|\]|\s)|registries\.)/m.test(text)) throw new Error('Custom registry controls unsupported');
+          let aliases = false;
+          for (const line of text.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            if (trimmed === '[aliases]') { aliases = true; continue; }
+            if (aliases && /^"[^"]+"\s*=\s*"[^"]+"\s*(?:#.*)?$/.test(trimmed)) continue;
+            throw new Error('Custom registry controls unsupported');
+          }
         } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
       }
-      const signaturePolicy = await firstExisting([join(userConfig,'containers','policy.json'),join(home,'.config','containers','policy.json'),'/etc/containers/policy.json']);
+      const signaturePolicy = await firstExisting([join(home,'.config','containers','policy.json'),'/etc/containers/policy.json']);
       if (!signaturePolicy) throw new Error('Registry trust policy unavailable');
+      const rules = parse(await readFile(signaturePolicy));
+      const dockerRules = rules.transports?.docker ?? {};
+      if (!dockerRules || typeof dockerRules !== 'object' || Array.isArray(dockerRules)) throw new Error('Unsupported trust policy');
+      for (const [scope,requirements] of Object.entries(dockerRules)) {
+        const slash = scope.lastIndexOf('/');
+        if (scope.includes('@') || /^index\.docker\.io(?:\/|$)/.test(scope) || (slash >= 0 ? scope.lastIndexOf(':') > slash : scope.includes(':') && !/:\d+$/.test(scope))) throw new Error('Tag, digest or alias trust policy unsupported');
+        if (!Array.isArray(requirements) || requirements.some((r:any) => r?.type !== 'reject' && r?.type !== 'insecureAcceptAnything')) throw new Error('Signature trust policy unsupported');
+      }
+      if (!Array.isArray(rules.default) || rules.default.some((r:any) => r?.type !== 'reject' && r?.type !== 'insecureAcceptAnything')) throw new Error('Signature trust policy unsupported');
+      const localPolicy = join(dir,'local-policy.json');
+      await writeFile(localPolicy,JSON.stringify({default:[{type:'reject'}],transports:{dir:{'':[{type:'insecureAcceptAnything'}]}}}));
       const signatureDir = await firstExisting([join(userConfig,'containers','registries.d'),join(home,'.config','containers','registries.d'),'/etc/containers/registries.d']);
       const certDir = options.certDir ?? join(dir,'certs');
       if (!options.certDir) await mkdir(certDir);
       const isolation = ['--registries-conf',registries,'--policy',signaturePolicy,...(signatureDir ? ['--registries.d',signatureDir] : [])];
       const skopeoEnv:Record<string,string> = {HOME:dir, PATH:'/usr/bin:/bin', LANG:'C', XDG_CONFIG_HOME:configHome, XDG_RUNTIME_DIR:dir};
+      const runtime = process.env.XDG_RUNTIME_DIR;
+      const authfile = await firstExisting([...(runtime && isAbsolute(runtime) ? [join(runtime,'containers','auth.json')] : []), join(home,'.docker','config.json')]);
+      const authInspect = authfile ? ['--authfile',authfile] : [];
+      const authCopy = authfile ? ['--src-authfile',authfile] : [];
       const skopeo = options.skopeo ?? '/usr/bin/skopeo';
       if (!skopeo.startsWith('/')) throw new Error('Invalid skopeo path');
       const tls = ['--tls-verify=true', '--cert-dir',certDir];
-      const raw = Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.pinned ? `${ref.repo}@${ref.pinned}` : ref.source}`],skopeoEnv,signal));
+      const raw = Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,...authInspect,`docker://${ref.pinned ? `${ref.repo}@${ref.pinned}` : ref.source}`],skopeoEnv,signal));
       const topDigest = digest(raw); if (ref.pinned && ref.pinned !== topDigest) throw new IntegrityError('Pinned digest mismatch');
       const top = parse(raw); let selected:Descriptor;
       if (indexes.includes(top.mediaType)) {
@@ -166,25 +195,25 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         if (!manifests.includes(top.mediaType)) throw new Error('Unsupported manifest');
         selected = {digest:topDigest,size:raw.length,mediaType:top.mediaType};
       }
-      const selectedRaw = selected.digest === topDigest ? raw : Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.repo}@${selected.digest}`],skopeoEnv,signal));
+      const selectedRaw = selected.digest === topDigest ? raw : Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,...authInspect,`docker://${ref.repo}@${selected.digest}`],skopeoEnv,signal));
       verify(selectedRaw,selected);
       const selectedManifest = parse(selectedRaw);
       if (selectedManifest.schemaVersion !== 2 || !manifests.includes(selectedManifest.mediaType) || selectedManifest.mediaType !== selected.mediaType || !descriptor(selectedManifest.config) || !Array.isArray(selectedManifest.layers) || !selectedManifest.layers.every(descriptor)) throw new IntegrityError('Invalid image manifest');
-      await command([skopeo,...isolation,'copy','--preserve-digests','--src-tls-verify=true','--src-cert-dir',certDir,`docker://${ref.repo}@${selected.digest}`,`dir:${stage}`],skopeoEnv,signal);
+      await command([skopeo,...isolation,'copy','--preserve-digests','--src-tls-verify=true','--src-cert-dir',certDir,...authCopy,`docker://${ref.repo}@${selected.digest}`,`dir:${stage}`],skopeoEnv,signal);
       const checked = await verifyStage(stage,selected);
       const [os,arch,variant] = target.split('/');
       if (checked.config.os !== os || checked.config.architecture !== arch || (variant !== undefined && checked.config.variant !== variant)) throw new IntegrityError('Platform mismatch');
       let scanSignals:Signal[];
       try {
-        await command([skopeo,...isolation,'copy',`dir:${stage}`,`docker-archive:${archive}:staged:scan`],skopeoEnv,signal);
+        await command([skopeo,'--registries-conf',registries,'--policy',localPolicy,'copy',`dir:${stage}`,`docker-archive:${archive}:staged:scan`],skopeoEnv,signal);
         verifyArchive(await readFile(archive),checked.configBytes,checked.config);
         scanSignals = await (options.scanner ?? trivy)('image',archive,signal);
       } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
       const artifact = {kind:'oci' as const,id:selected.digest,source:request.source,destination:ref.source.split('@')[0]};
       return {artifact, inspect:async () => [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])], publish:async (s:AbortSignal) => {
         // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
-        const destinationKey = `${ref.repo}:${artifact.destination.slice(artifact.destination.lastIndexOf(':') + 1)}`;
-        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${socket}:${destinationKey}`).digest('hex')}`);
+        const destinationKey = ociDestinationKey(request.source);
+        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${socketInfo.dev}:${socketInfo.ino}:${destinationKey}`).digest('hex')}`);
         await mkdir(lock,{mode:0o700});
         try {
           if (await dockerImage(socket,artifact.destination,s)) throw new Error('Destination tag already exists');
@@ -201,7 +230,7 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
             pulled = true;
             const image = JSON.parse(await command([docker,'image','inspect',transport],dockerEnv,s));
             const entry = Array.isArray(image) && image.length === 1 ? image[0] : null;
-            if (!entry || ![checked.manifest.config.digest,selected.digest].includes(entry.Id) || !Array.isArray(entry.RepoDigests) || !entry.RepoDigests.includes(transport) || entry.Os !== checked.config.os || entry.Architecture !== checked.config.architecture || !Array.isArray(entry.RootFS?.Layers) || JSON.stringify(entry.RootFS.Layers) !== JSON.stringify(checked.config.rootfs?.diff_ids)) throw new IntegrityError('Docker image mismatch');
+            if (!entry || ![checked.manifest.config.digest,selected.digest].includes(entry.Id) || !Array.isArray(entry.RepoDigests) || !entry.RepoDigests.includes(transport) || entry.Os !== checked.config.os || entry.Architecture !== checked.config.architecture || !entry.RootFS || (entry.RootFS.Layers !== undefined && !Array.isArray(entry.RootFS.Layers)) || JSON.stringify(entry.RootFS.Layers ?? []) !== JSON.stringify(checked.config.rootfs?.diff_ids)) throw new IntegrityError('Docker image mismatch');
             if (await dockerImage(socket,artifact.destination,s)) throw new Error('Destination tag already exists');
             await command([docker,'tag',transport,artifact.destination],dockerEnv,s);
           } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch (error) { if (pulled) throw error; } } }

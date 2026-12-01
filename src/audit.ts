@@ -1,11 +1,12 @@
 import { mkdir, open, chmod, lstat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { safeCode, sanitizeSource, type Audit } from './admission';
 
 export const audit:Audit = async entry => {
-  const root = process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+  const stateHome = process.env.XDG_STATE_HOME;
+  const root = stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state');
   const directory = join(root, 'omp-prescan');
   await mkdir(directory, {recursive:true, mode:0o700});
   const info = await lstat(directory);

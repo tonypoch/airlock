@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
-import { admit, IntegrityError, type Adapter } from '../src/admission';
+import { admit, admitWithTimeouts, sanitizeSource, IntegrityError, type Adapter } from '../src/admission';
 import { loadPolicy } from '../src/config';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { run } from '../src/process';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,4 +40,74 @@ test('policy defaults and rejects malformed policy', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'prescan-config-')); const previous = process.env.XDG_CONFIG_HOME;
   try { process.env.XDG_CONFIG_HOME = dir; expect((await loadPolicy()).reputation.enabled).toBe(false); await Bun.write(join(dir, 'omp-prescan', 'policy.json'), '{"trustedGitOrigins":["http://example.test"]}'); await expect(loadPolicy()).rejects.toThrow(); }
   finally { if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous; await rm(dir, {recursive:true,force:true}); }
+});
+
+test('inspection deadline leaves a fresh confirmation window', async () => {
+  let published = false;
+  const adapter:Adapter = async () => ({artifact, inspect:async signal => {await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), {once:true})); throw new Error('timed out');}, publish:async () => {published = true;}, dispose:async () => {}});
+  const result = await admitWithTimeouts(adapter, request, {id:'call', confirm:async (_a, reasons, signal) => {expect(signal.aborted).toBe(false); expect(reasons).toContain('inspection-unavailable'); return true;}}, async () => {}, {phaseMs:10, confirmMs:100});
+  expect(result.status).toBe('published'); expect(published).toBe(true);
+});
+
+test('waits for interrupted inspection before disposal', async () => {
+  const controller = new AbortController(); let active = false, disposedWhileActive = false;
+  const adapter:Adapter = async () => ({artifact, inspect:async signal => {active = true; controller.abort(); await Bun.sleep(10); expect(signal.aborted).toBe(true); active = false; throw new Error('cancel');}, publish:async () => {}, dispose:async () => {disposedWhileActive = active;}});
+  const result = await admit(adapter, request, {id:'call', signal:controller.signal, confirm:async () => true}, async () => {});
+  expect(result.status).toBe('error'); expect(disposedWhileActive).toBe(false);
+});
+
+test('successful publication remains published after cancellation or disposal error', async () => {
+  const controller = new AbortController();
+  const adapter:Adapter = async () => ({artifact, inspect:async () => [], publish:async () => {controller.abort();}, dispose:async () => {throw new Error('private');}});
+  const result = await admit(adapter, request, {id:'call', signal:controller.signal, confirm:async () => true}, async () => {});
+  expect(result.status).toBe('published'); expect(result.reasons).toContain('disposal-error');
+});
+
+test('confirmation that synchronously cancels and rejects is observed', async () => {
+  const controller = new AbortController();
+  const adapter:Adapter = async () => ({artifact, inspect:async () => [{severity:'confirm',code:'unknown-hash'}], publish:async () => {throw new Error('published');}, dispose:async () => {}});
+  const result = await admit(adapter, request, {id:'call', signal:controller.signal, confirm:() => {controller.abort(); return Promise.reject(new Error('private'));}}, async () => {});
+  expect(result.status).not.toBe('published'); await Bun.sleep(0);
+});
+
+test('explicit null policy fields are rejected', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'prescan-null-')); const previous = process.env.XDG_CONFIG_HOME;
+  try { process.env.XDG_CONFIG_HOME = dir;
+    for (const policy of [{trustedGitOrigins:null}, {trustedRegistries:null}, {binaries:null}, {reputation:null}, {reputation:{enabled:null}}, {reputation:{privateOrigins:null}}]) {
+      await Bun.write(join(dir, 'omp-prescan', 'policy.json'), JSON.stringify(policy)); await expect(loadPolicy()).rejects.toThrow();
+    }
+  } finally { if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous; await rm(dir, {recursive:true,force:true}); }
+});
+
+test('strips all URL userinfo, query and fragment', () => {
+  const clean = new URL(sanitizeSource('https://user:pass@example.test/a?token=secret#fragment'));
+  expect(clean.href).toBe('https://example.test/a');
+  expect(clean.username).toBe(''); expect(clean.password).toBe('');
+});
+
+test('relative configuration override cannot replace home policy', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'prescan-home-'));
+  try {
+    await Bun.write(join(home, '.config', 'omp-prescan', 'policy.json'), JSON.stringify({trustedGitOrigins:['https://example.test']}));
+    const result = await run([process.execPath, '-e', "import {loadPolicy} from './src/config.ts'; console.log(JSON.stringify(await loadPolicy()))"], {cwd:process.cwd(), env:{HOME:home, XDG_CONFIG_HOME:'relative-prescan', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
+    expect(JSON.parse(result.stdout).trustedGitOrigins).toEqual(['https://example.test']);
+  } finally { await rm(home, {recursive:true,force:true}); }
+});
+
+test('relative state override writes audit under home', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'prescan-state-'));
+  try {
+    const script = "import {audit} from './src/audit.ts'; await audit({callId:'1',kind:'binary',outcome:{status:'denied',reasons:['unknown-hash']}})";
+    const result = await run([process.execPath, '-e', script], {cwd:process.cwd(), env:{HOME:home, XDG_STATE_HOME:'relative-prescan', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
+    expect(result.code).toBe(0);
+    expect(await Bun.file(join(home, '.local', 'state', 'omp-prescan', 'audit.jsonl')).exists()).toBe(true);
+  } finally { await rm(home, {recursive:true,force:true}); }
+});
+
+test('expired confirmation cannot publish even when it later resolves', async () => {
+  const deferred = Promise.withResolvers<boolean>(); let published = false;
+  const adapter:Adapter = async () => ({artifact, inspect:async () => [{severity:'confirm',code:'unknown-hash'}], publish:async () => {published = true;}, dispose:async () => {}});
+  const result = await admitWithTimeouts(adapter, request, {id:'call', confirm:() => deferred.promise}, async () => {}, {phaseMs:100, confirmMs:10});
+  deferred.resolve(true);
+  expect(result.status).toBe('denied'); expect(published).toBe(false);
 });

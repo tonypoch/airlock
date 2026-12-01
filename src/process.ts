@@ -1,18 +1,35 @@
+import { spawn } from 'node:child_process';
+
 export async function run(argv:readonly [string,...string[]], options:{cwd:string; env:Record<string,string>; signal:AbortSignal; timeoutMs:number; maxBytes:number}):Promise<{code:number; stdout:string}> {
   if (options.signal.aborted) throw new Error('Process cancelled');
-  const child = Bun.spawn([...argv], {cwd:options.cwd, env:options.env, stdin:'ignore', stdout:'pipe', stderr:'pipe'});
+  const child = spawn(argv[0], argv.slice(1), {cwd:options.cwd, env:options.env, detached:true, stdio:['ignore','pipe','pipe']});
   let stopped = false, size = 0;
-  const stop = () => { stopped = true; try { child.kill('SIGKILL'); } catch {} };
+  const chunks:Buffer[] = [];
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (child.pid !== undefined) { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} } }
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
   options.signal.addEventListener('abort', stop, {once:true});
   const timer = setTimeout(stop, options.timeoutMs);
-  const collect = async (stream:ReadableStream<Uint8Array>, keep:boolean) => {
-    const reader = stream.getReader(); const chunks:Uint8Array[] = [];
-    try { while (true) { const {done, value} = await reader.read(); if (done) break; size += value.byteLength; if (size > options.maxBytes) {stop(); continue;} if (keep) chunks.push(value); } } finally { reader.releaseLock(); }
-    return keep ? Buffer.concat(chunks).toString('utf8') : '';
+  const exited = new Promise<number>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', code => resolve(code ?? -1));
+  });
+  const collect = async (stream:NodeJS.ReadableStream, keep:boolean) => {
+    for await (const chunk of stream) {
+      const bytes = chunk as Buffer;
+      size += bytes.length;
+      if (size > options.maxBytes) { stop(); break; }
+      if (keep) chunks.push(bytes);
+    }
   };
   try {
-    const [stdout, , code] = await Promise.all([collect(child.stdout, true), collect(child.stderr, false), child.exited]);
-    if (stopped || options.signal.aborted) throw new Error('Process unavailable');
-    return {code, stdout};
-  } finally { clearTimeout(timer); options.signal.removeEventListener('abort', stop); if (child.exitCode === null) {stop(); await child.exited;} }
+    if (options.signal.aborted) stop();
+    const results = await Promise.allSettled([exited, collect(child.stdout, true), collect(child.stderr, false)]);
+    if (stopped || options.signal.aborted || results.some(result => result.status === 'rejected')) throw new Error('Process unavailable');
+    return {code:(results[0] as PromiseFulfilledResult<number>).value, stdout:Buffer.concat(chunks).toString('utf8')};
+  } finally { clearTimeout(timer); options.signal.removeEventListener('abort', stop); }
 }

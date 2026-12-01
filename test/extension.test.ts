@@ -11,11 +11,13 @@ afterAll(() => rmSync(work, {recursive:true, force:true}));
 
 type TestDialog = {render(width:number):string[]; handleInput(data:string):void; dispose():void};
 type TestFactory = (tui:unknown, theme:unknown, keys:unknown, done:(result:boolean)=>void)=>TestDialog;
+type TestOptions = {overlay:boolean; onHandle(handle:{isFocused():boolean; getBounds():{width:number; height:number}}):void};
 function localDialog(key:string, observed?:string[][]) {
-  return {custom:async (factory:TestFactory) => {
+  return {custom:async (factory:TestFactory, options:TestOptions) => {
     let result = false;
     const dialog = factory({terminal:{rows:45}}, {}, {}, value => {result = value;});
     const lines = dialog.render(120);
+    options.onHandle({isFocused:() => true, getBounds:() => ({width:120, height:lines.length})});
     observed?.push(lines);
     dialog.handleInput(key);
     dialog.dispose();
@@ -86,10 +88,11 @@ test('dialog abort and insufficient terminal space cannot approve', async () => 
   registerPrescan(pi, async (_request, call) => ({status:await call.confirm({id:'sha256:abc',kind:'binary',source:'https://example.test/a',destination:'/long/target'}, ['unknown-hash'], controller.signal) ? 'published' : 'denied', reasons:[]}));
   if (!tool) throw new Error('tool not registered');
   const input = {kind:'binary',source:'https://example.test/a',destination:'target'};
-  const custom = (abort:boolean) => async (factory:TestFactory) => {
+  const custom = (abort:boolean) => async (factory:TestFactory, options:TestOptions) => {
     let result = false;
-    const dialog = factory({terminal:{rows:abort ? 45 : 10}}, {}, {}, value => {result = value;});
-    dialog.render(80);
+    const dialog = factory({terminal:{rows:45}}, {}, {}, value => {result = value;});
+    const lines = dialog.render(80);
+    options.onHandle({isFocused:() => true, getBounds:() => ({width:80, height:abort ? lines.length : 1})});
     if (abort) controller.abort();
     dialog.handleInput('a');
     dialog.dispose();
@@ -97,6 +100,35 @@ test('dialog abort and insufficient terminal space cannot approve', async () => 
   };
   expect(await tool.execute('small', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:{custom:custom(false)}})).toMatchObject({isError:true});
   expect(await tool.execute('abort', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:{custom:custom(true)}})).toMatchObject({isError:true});
+});
+
+test('concurrent confirmations are serialized and disposal denies only the current artifact', async () => {
+  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
+  registerPrescan(pi, async (_request, call) => ({status:await call.confirm({id:call.id,kind:'binary',source:'https://example.test/a',destination:call.id}, ['unknown-hash'], new AbortController().signal) ? 'published' : 'denied', reasons:[]}));
+  if (!tool) throw new Error('tool not registered');
+  const ready = [Promise.withResolvers<TestDialog>(), Promise.withResolvers<TestDialog>()];
+  const shown:string[][] = [];
+  const ui = {custom:async (factory:TestFactory, options:TestOptions) => {
+    const result = Promise.withResolvers<boolean>();
+    const dialog = factory({}, {}, {}, result.resolve);
+    const lines = dialog.render(120);
+    options.onHandle({isFocused:() => true, getBounds:() => ({width:120, height:lines.length})});
+    shown.push(lines); ready[shown.length - 1].resolve(dialog);
+    return result.promise;
+  }};
+  const input = {kind:'binary',source:'https://example.test/a',destination:'target'};
+  const first = tool.execute('first', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui});
+  const second = tool.execute('second', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui});
+  const firstDialog = await ready[0].promise;
+  expect(shown).toHaveLength(1);
+  expect(shown[0].join('\n')).toContain('ID: first');
+  firstDialog.dispose();
+  expect(await first).toMatchObject({isError:true});
+  const secondDialog = await ready[1].promise;
+  expect(shown[1].join('\n')).toContain('ID: second');
+  secondDialog.handleInput('a');
+  expect(await second).toMatchObject({isError:false});
 });
 
 test('default factory denies unknown binaries outside TUI and publishes only after explicit approval', async () => {
@@ -109,7 +141,7 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
     prescan(pi);
     if (!tool) throw new Error('tool not registered');
     let prompts = 0;
-    const ui = {custom:async (factory:TestFactory) => {prompts++; return localDialog('a').custom(factory);}};
+    const ui = {custom:async (factory:TestFactory, options:TestOptions) => {prompts++; return localDialog('a').custom(factory, options);}};
     const input = {kind:'binary', source:'https://example.test/unknown', destination:'denied'};
     const denied = await tool.execute('headless', input, undefined, undefined, {cwd:work, mode:'print', hasUI:true, ui});
     expect(denied).toMatchObject({isError:true});

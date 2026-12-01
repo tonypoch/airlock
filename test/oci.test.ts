@@ -4,6 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { startStagedRegistry } from '../src/oci-registry';
+import { ociAdapter } from '../src/oci';
+
+test('rejects a digest-only reference without touching the daemon', async () => {
+  const adapter = ociAdapter({trustedGitOrigins:[], trustedRegistries:[], binaries:{}, reputation:{enabled:false, privateOrigins:[]}});
+  await expect(adapter({kind:'oci', source:`example.test/image@sha256:${'1'.repeat(64)}`, cwd:'/tmp'}, new AbortController().signal)).rejects.toThrow();
+});
 
 const digest = (data:Buffer|string) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
 

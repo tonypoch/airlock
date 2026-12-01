@@ -29,11 +29,6 @@ export function https(source: string): boolean {
   return webUrl(source, false);
 }
 export function oci(source: string): boolean {
-  const at = source.indexOf('@');
-  const withoutDigest = at < 0 ? source : source.slice(0, at);
-  const colon = withoutDigest.lastIndexOf(':');
-  const name = colon > withoutDigest.lastIndexOf('/') ? withoutDigest.slice(0, colon) : withoutDigest;
-  if (name.length > 255) return false;
   const pieces = source.split('@');
   if (pieces.length > 2 || (pieces[1] !== undefined && !/^sha256:[a-f0-9]{64}$/.test(pieces[1]))) return false;
   const parts = pieces[0].split('/');
@@ -46,7 +41,7 @@ export function oci(source: string): boolean {
   const match = /^([^:]+)(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?$/.exec(last);
   if (!match || (pieces[1] !== undefined && !match[2])) return false;
   parts.push(match[1]);
-  return parts.every(part => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
+  return parts.join('/').length <= 255 && parts.every(part => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
 }
 export function platform(value: string): boolean { return /^[a-z0-9]+\/[a-z0-9_]+(?:\/[a-z0-9_]+)?$/.test(value); }
 
@@ -70,7 +65,7 @@ function literal(node: Parser.SyntaxNode): string | undefined {
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'];
 const dockerValueOptions = ['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'];
 const gitFlagOptions = ['--bare', '--no-pager', '--paginate', '-p', '-P', '--no-advice', '--no-replace-objects', '--no-optional-locks', '--no-lazy-fetch', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
-const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify', '--disable-content-trust'];
+const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify', '--disable-content-trust', '--version', '-v', '--help'];
 function subcommand(executable: string | undefined, args: (string | undefined)[]): string | undefined {
   const values = executable === 'git' ? gitValueOptions : dockerValueOptions;
   const flags = executable === 'git' ? gitFlagOptions : dockerFlagOptions;
@@ -105,7 +100,8 @@ export function classify(input: BashInput, sessionCwd: string): Selection {
     const recognized = (executable === 'git' && subcommand(executable, values) === 'clone') || (executable === 'docker' && subcommand(executable, values) === 'pull') || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
     if (!recognized) continue;
     const standalone = commands.length === 1 && command.parent?.type === 'program' && root.namedChildren.filter(n => n.type !== 'comment').length === 1 && !root.children.some(n => n.type === '&' || n.type === ';') && !command.namedChildren.some(n => n.type === 'variable_assignment' || n.type.includes('redirect'));
-    if (standalone && values.length === 3 && ((executable === 'curl' && (first === '-q' || first === '--disable') && (values[1] === '--head' || values[1] === '-I')) || (executable === 'wget' && first === '--no-config' && values[1] === '--spider')) && values[2] !== undefined && webUrl(values[2], true)) continue;
+    if (standalone && executable === 'curl' && values.length === 3 && (first === '-q' || first === '--disable') && (values[1] === '--head' || values[1] === '-I') && values[2] !== undefined && !/[\[\]{}]/.test(values[2]) && webUrl(values[2], true)) continue;
+    if (standalone && executable === 'wget' && values.length === 4 && first === '--no-config' && ((values[1] === '--spider' && values[2] === '--max-redirect=0') || (values[1] === '--max-redirect=0' && values[2] === '--spider')) && values[3] !== undefined && webUrl(values[3], true)) continue;
     if (!standalone || input.pty || input.async || input.notify || input.name || input.ready) return reject();
     const cwd = workingDirectory(input.cwd, sessionCwd);
     if (!cwd || values.some(v => v === undefined)) return reject();

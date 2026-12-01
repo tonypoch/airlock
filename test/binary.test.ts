@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, rm, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { binaryAdapter } from '../src/binary';
@@ -105,4 +105,55 @@ test('rejects redirects and enforces a streaming size limit', async () => fixtur
   const large:typeof fetch = async () => new Response(new ReadableStream({pull(controller) {controller.enqueue(new Uint8Array(1024 * 1024));}}));
   await expect(binaryAdapter(p,{fetch:large})(request,new AbortController().signal)).rejects.toThrow();
   expect(await readdir(dir)).toEqual([]);
+}));
+
+test('known checksum mismatch blocks before signature or VT and cannot publish directly', async () => fixture(async (_dir, request) => {
+  const p = policy(); p.binaries[source] = {sha256:'0'.repeat(64), publicKeyPem:'invalid', signatureUrl:'https://downloads.example.test/tool.sig'}; p.reputation.enabled = true;
+  const calls:string[] = []; let confirms = 0;
+  const fetcher:typeof fetch = async input => { calls.push(String(input)); if (String(input) !== source) throw new Error('must not fetch'); return new Response(bytes); };
+  const result = await admit(binaryAdapter(p,{fetch:fetcher,vtApiKey:'key'}),request,{id:'x',confirm:async () => {confirms++; return true;}},audit);
+  expect(result.status).toBe('blocked'); expect(calls).toEqual([source]); expect(confirms).toBe(0);
+  const staged = await binaryAdapter(p,{fetch:fetcher,vtApiKey:'key'})(request,new AbortController().signal);
+  await expect(staged.publish(new AbortController().signal)).rejects.toThrow(); await staged.dispose();
+}));
+
+test('definitively missing or empty signatures block without a reputation lookup', async () => fixture(async (_dir, request) => {
+  const {publicKey} = generateKeyPairSync('ed25519'); const p = policy();
+  p.binaries[source] = {publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),signatureUrl:'https://downloads.example.test/tool.sig'}; p.reputation.enabled = true;
+  for (const status of [200,404,410]) {
+    const calls:string[] = []; const fetcher:typeof fetch = async input => {calls.push(String(input)); return String(input) === source ? new Response(bytes) : new Response('',{status});};
+    const result = await admit(binaryAdapter(p,{fetch:fetcher,vtApiKey:'key'}),request,opts,audit);
+    expect(result.status).toBe('blocked'); expect(calls).toEqual([source,'https://downloads.example.test/tool.sig']);
+  }
+}));
+
+test('replacement of staged pathname never publishes replacement bytes', async () => fixture(async (dir, request) => {
+  const p = policy(); p.binaries[source] = {sha256:hash}; const fetcher:typeof fetch = async () => new Response(bytes);
+  const staged = await binaryAdapter(p,{fetch:fetcher})(request,new AbortController().signal);
+  expect(await staged.inspect(new AbortController().signal)).toEqual([]);
+  const quarantine = (await readdir(dir))[0]; const path = join(dir,quarantine,'artifact');
+  await rename(path, path + '.old'); await writeFile(path,'attacker bytes');
+  const published = await staged.publish(new AbortController().signal).then(() => true, () => false);
+  if (published) expect(await Bun.file(request.destination).bytes()).toEqual(new Uint8Array(bytes));
+  else expect(await Bun.file(request.destination).exists()).toBe(false);
+  await staged.dispose();
+}));
+
+test('destination parent replacement cannot redirect publication', async () => fixture(async (dir, request) => {
+  const parent = join(dir,'target'); await Bun.write(join(parent,'placeholder'),'x');
+  request.destination = join(parent,'out');
+  const p = policy(); p.binaries[source] = {sha256:hash}; const fetcher:typeof fetch = async () => new Response(bytes);
+  const staged = await binaryAdapter(p,{fetch:fetcher})(request,new AbortController().signal);
+  expect(await staged.inspect(new AbortController().signal)).toEqual([]);
+  await rename(parent,join(dir,'moved')); await Bun.write(join(parent,'placeholder'),'y');
+  await staged.publish(new AbortController().signal);
+  expect(await Bun.file(join(dir,'moved','out')).bytes()).toEqual(new Uint8Array(bytes));
+  expect(await Bun.file(request.destination).exists()).toBe(false); await staged.dispose();
+}));
+
+test('synchronous cancellation with rejecting fetch is observed without unhandled rejection', async () => fixture(async (_dir, request) => {
+  const controller = new AbortController(); let calls = 0;
+  const fetcher:typeof fetch = () => {calls++; controller.abort(); return Promise.reject(new Error('offline'));};
+  await expect(binaryAdapter(policy(),{fetch:fetcher})(request,controller.signal)).rejects.toThrow();
+  await Promise.resolve(); expect(calls).toBe(1);
 }));

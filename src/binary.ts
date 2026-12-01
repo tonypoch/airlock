@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { mkdtemp, open, readFile, rm, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -100,7 +100,7 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
       let blocked = !!entry?.sha256 && entry.sha256 !== sha256;
       let inspected = false;
       return {
-        artifact:{id:randomUUID(), kind:'binary', source:request.source, destination},
+        artifact:{id:`sha256:${sha256}`, kind:'binary', source:request.source, destination},
         async inspect(outer:AbortSignal):Promise<Signal[]> {
           const signal = AbortSignal.any([outer, AbortSignal.timeout(TIMEOUT)]);
           if (signal.aborted) throw new Error('Cancelled');

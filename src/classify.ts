@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from 'node:path';
+import { statSync } from 'node:fs';
 import type Parser from 'tree-sitter';
 
 export type BashInput = { command: string; cwd?: string; timeout?: number; pty?: boolean; async?: boolean; notify?: string; name?: string; ready?: unknown };
@@ -17,13 +18,28 @@ try {
 const reject = (): Selection => ({tag:'reject', reason:'Unsupported or unsafe download command'});
 export function workingDirectory(cwd: unknown, sessionCwd: string): string | undefined {
   if (!isAbsolute(sessionCwd) || sessionCwd.includes('\0') || (cwd !== undefined && (typeof cwd !== 'string' || !cwd || cwd.includes('\0')))) return;
-  return resolve(sessionCwd, (cwd as string | undefined) ?? '.');
+  const path = resolve(sessionCwd, (cwd as string | undefined) ?? '.');
+  try { return statSync(path).isDirectory() ? path : undefined; } catch { return; }
 }
 export function https(source: string): boolean {
+  if (!/^https:\/\/[^/?#]+/i.test(source) || /[\s\\\x00-\x1f\x7f]/.test(source)) return false;
   try { const url = new URL(source); return url.protocol === 'https:' && !!url.hostname; } catch { return false; }
 }
 export function oci(source: string): boolean {
-  return /^(?=.{1,255}$)(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?\/)*(?:[a-z0-9]+(?:[._-][a-z0-9]+)*)(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[a-f0-9]{64})?$/.test(source);
+  if (source.length > 255) return false;
+  const pieces = source.split('@');
+  if (pieces.length > 2 || (pieces[1] !== undefined && !/^sha256:[a-f0-9]{64}$/.test(pieces[1]))) return false;
+  const parts = pieces[0].split('/');
+  if (parts.length > 1 && (parts[0] === 'localhost' || /[.:]/.test(parts[0]) || parts[0].startsWith('['))) {
+    const registry = parts.shift()!;
+    if (!/^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)(?::[0-9]+)?$/.test(registry)) return false;
+  }
+  const last = parts.pop();
+  if (!last) return false;
+  const match = /^([^:]+)(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?$/.exec(last);
+  if (!match || (pieces[1] !== undefined && !match[2])) return false;
+  parts.push(match[1]);
+  return parts.every(part => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
 }
 export function platform(value: string): boolean { return /^[a-z0-9]+\/[a-z0-9_]+(?:\/[a-z0-9_]+)?$/.test(value); }
 
@@ -44,6 +60,26 @@ function literal(node: Parser.SyntaxNode): string | undefined {
   return;
 }
 
+const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'];
+const dockerValueOptions = ['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'];
+const gitFlagOptions = ['--bare', '--no-pager', '--paginate', '-p', '-P', '--no-replace-objects', '--no-optional-locks', '--no-lazy-fetch', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
+const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify'];
+function subcommand(executable: string | undefined, args: (string | undefined)[]): string | undefined {
+  const values = executable === 'git' ? gitValueOptions : dockerValueOptions;
+  const flags = executable === 'git' ? gitFlagOptions : dockerFlagOptions;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === undefined) return;
+    if (values.includes(arg)) { i++; continue; }
+    if (flags.includes(arg)) continue;
+    const equal = arg.indexOf('=');
+    if (equal > 0 && values.includes(arg.slice(0, equal))) continue;
+    if (executable === 'git' && /^-[Cc].+/.test(arg)) continue;
+    if (executable === 'docker' && /^-[Hcl].+/.test(arg)) continue;
+    return arg;
+  }
+}
+
 export function classify(input: BashInput, sessionCwd: string): Selection {
   if (!parser) return {tag:'reject', reason:'Bash parser unavailable'};
   let root: Parser.SyntaxNode;
@@ -56,12 +92,14 @@ export function classify(input: BashInput, sessionCwd: string): Selection {
     const name = command.childForFieldName('name');
     const args = command.childrenForFieldName('argument');
     const executable = name && literal(name);
-    const first = args[0] && literal(args[0]);
-    const recognized = (executable === 'git' && first === 'clone') || (executable === 'docker' && first === 'pull') || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
-    if (!recognized) continue;
-    if (commands.length !== 1 || command.parent?.type !== 'program' || root.namedChildren.filter(n => n.type !== 'comment').length !== 1 || root.children.some(n => n.type === '&' || n.type === ';') || input.pty || input.async || input.notify || input.name || input.ready || command.namedChildren.some(n => n.type === 'variable_assignment' || n.type.includes('redirect'))) return reject();
-    const cwd = workingDirectory(input.cwd, sessionCwd);
     const values = args.map(literal);
+    const first = values[0];
+    const recognized = (executable === 'git' && subcommand(executable, values) === 'clone') || (executable === 'docker' && subcommand(executable, values) === 'pull') || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
+    if (!recognized) continue;
+    const standalone = commands.length === 1 && command.parent?.type === 'program' && root.namedChildren.filter(n => n.type !== 'comment').length === 1 && !root.children.some(n => n.type === '&' || n.type === ';') && !command.namedChildren.some(n => n.type === 'variable_assignment' || n.type.includes('redirect'));
+    if (standalone && values.length === 2 && ((executable === 'curl' && (first === '--head' || first === '-I')) || (executable === 'wget' && first === '--spider')) && values[1] !== undefined && https(values[1])) continue;
+    if (!standalone || input.pty || input.async || input.notify || input.name || input.ready) return reject();
+    const cwd = workingDirectory(input.cwd, sessionCwd);
     if (!cwd || values.some(v => v === undefined)) return reject();
     const a = values as string[];
     if (executable === 'git' && (a.length === 2 || a.length === 3) && https(a[1]) && (a.length === 2 || (!!a[2] && !a[2].startsWith('-')))) return {tag:'download', request:{kind:'git', source:a[1], cwd, ...(a[2] ? {destination:a[2]} : {})}};

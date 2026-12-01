@@ -39,7 +39,8 @@ export function registerPrescan(pi:API, execute:ExecuteDownload):void {
         return approved && !confirmationSignal.aborted;
       };
       const outcome = await execute(download, {id, signal, confirm});
-      return {content:[{type:'text', text:`Artifact admission: ${outcome.status}`}], details:outcome};
+      const status = outcome.status === 'published' || outcome.status === 'denied' || outcome.status === 'blocked' ? outcome.status : 'error';
+      return {content:[{type:'text', text:`Artifact admission: ${status}`}], details:{status}};
     },
   });
 }

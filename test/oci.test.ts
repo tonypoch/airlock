@@ -38,7 +38,7 @@ test('registry serves only validated staged manifests and blobs by digest', asyn
       expect(head.headers.get('content-length')).toBe(String(blob.length));
       expect((await head.arrayBuffer()).byteLength).toBe(0);
       await writeFile(join(dir, blobDigest.slice(7)), 'tampered');
-      expect((await fetch(`${base}/blobs/${blobDigest}`)).status).toBe(500);
+      expect(await (await fetch(`${base}/blobs/${blobDigest}`)).text()).toBe('local fixture');
     } finally { registry.close(); }
   } finally { controller.abort(); await rm(dir, {recursive:true, force:true}); }
 });
@@ -65,4 +65,15 @@ test('registry rejects unsupported manifest types', async () => {
   try {
     await expect(startStagedRegistry(dir, {digest:digest(manifest), mediaType:'text/plain'}, new AbortController().signal)).rejects.toThrow();
   } finally { await rm(dir, {recursive:true, force:true}); }
+});
+
+test('registry rejects foreign layer URLs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oci-test-'));
+  const blob = Buffer.from('config');
+  const descriptor = {digest:digest(blob), size:blob.length};
+  const manifest = Buffer.from(JSON.stringify({schemaVersion:2, mediaType:'application/vnd.oci.image.manifest.v1+json', config:descriptor, layers:[{...descriptor,urls:['https://example.invalid/layer']}]}));
+  await writeFile(join(dir,'manifest.json'),manifest);
+  await writeFile(join(dir,descriptor.digest.slice(7)),blob);
+  try { await expect(startStagedRegistry(dir,{digest:digest(manifest),mediaType:'application/vnd.oci.image.manifest.v1+json'},new AbortController().signal)).rejects.toThrow(); }
+  finally { await rm(dir,{recursive:true,force:true}); }
 });

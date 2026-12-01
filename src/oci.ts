@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { oci, platform as validPlatform } from './classify';
 import { IntegrityError, type Adapter, type Signal } from './admission';
 import type { Policy } from './config';
@@ -15,8 +17,30 @@ const digest = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).
 const isDigest = (v:unknown):v is string => typeof v === 'string' && /^sha256:[a-f0-9]{64}$/.test(v);
 const manifests = ['application/vnd.oci.image.manifest.v1+json','application/vnd.docker.distribution.manifest.v2+json'];
 const indexes = ['application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.list.v2+json'];
-function descriptor(v:any):v is Descriptor { return v && isDigest(v.digest) && Number.isSafeInteger(v.size) && v.size >= 0; }
+function descriptor(v:any):v is Descriptor { return v && isDigest(v.digest) && Number.isSafeInteger(v.size) && v.size >= 0 && v.urls === undefined; }
 function parse(data:Buffer):any { try { const v = JSON.parse(data.toString('utf8')); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; return v; } catch { throw new IntegrityError('Invalid JSON'); } }
+async function dockerImage(socket:string, name:string, signal:AbortSignal):Promise<any | null> {
+  return await new Promise((resolve,reject) => {
+    const req = httpRequest({socketPath:socket, path:`/images/${encodeURIComponent(name)}/json`, signal}, response => {
+      if (response.statusCode === 404) { response.resume(); resolve(null); return; }
+      if (response.statusCode !== 200) { response.resume(); reject(new Error('Docker inspect unavailable')); return; }
+      const chunks:Buffer[] = []; let size = 0;
+      response.on('data', (chunk:Buffer) => { size += chunk.length; if (size > 16*1024*1024) response.destroy(new Error('Docker inspect too large')); else chunks.push(chunk); });
+      response.on('error',reject);
+      response.on('end',() => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch (e) { reject(e); } });
+    });
+    req.on('error',reject); req.end();
+  });
+}
+async function verifyBlob(path:string, desc:Descriptor) {
+  const hash = createHash('sha256'); let size = 0;
+  for await (const chunk of createReadStream(path)) { size += chunk.length; if (size > desc.size) throw new IntegrityError('Descriptor mismatch'); hash.update(chunk); }
+  if (size !== desc.size || `sha256:${hash.digest('hex')}` !== desc.digest) throw new IntegrityError('Descriptor mismatch');
+}
+async function firstExisting(paths:string[]) {
+  for (const path of paths) { try { await access(path); return path; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; } }
+  return undefined;
+}
 function normalize(source:string) {
   if (!oci(source)) throw new Error('Invalid image reference');
   const [name, pinned] = source.split('@');
@@ -37,7 +61,7 @@ async function verifyStage(dir:string, selected:Descriptor) {
     const m = parse(manifest);
     if (m.schemaVersion !== 2 || !manifests.includes(m.mediaType) || (selected.mediaType && selected.mediaType !== m.mediaType) || !descriptor(m.config) || !Array.isArray(m.layers) || !m.layers.every(descriptor)) throw new IntegrityError('Invalid image manifest');
     const config = await readFile(join(dir,m.config.digest.slice(7))); verify(config,m.config);
-    for (const layer of m.layers) verify(await readFile(join(dir,layer.digest.slice(7))),layer);
+    for (const layer of m.layers) await verifyBlob(join(dir,layer.digest.slice(7)),layer);
     return {manifest:m, config:parse(config), configBytes:config};
   } catch (error) {
     if (error instanceof IntegrityError) throw error;
@@ -80,11 +104,17 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
     if ((host && !host.startsWith('unix:///')) || (host && process.env.DOCKER_CONTEXT)) throw new Error('Remote or ambiguous daemon unsupported');
     const dockerEnv:Record<string,string> = {HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C'};
     for (const key of ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG','DOCKER_API_VERSION','XDG_RUNTIME_DIR']) if (process.env[key]) dockerEnv[key] = process.env[key]!;
-    const command = async (argv:[string,...string[]], env:Record<string,string>, s:AbortSignal) => { const r = await run(argv,{cwd:homedir(),env,signal:s,timeoutMs:60_000,maxBytes:16*1024*1024}); if (r.code !== 0) throw new Error('Command failed'); return r.stdout; };
+    let pinnedHost:string | undefined;
+    const command = async (argv:[string,...string[]], env:Record<string,string>, s:AbortSignal) => { if (pinnedHost && argv[0] === (options.docker ?? '/usr/bin/docker')) argv = [argv[0],'--host',pinnedHost,...argv.slice(1)]; const r = await run(argv,{cwd:homedir(),env,signal:s,timeoutMs:60_000,maxBytes:16*1024*1024}); if (r.code !== 0) throw new Error('Command failed'); return r.stdout; };
     const docker = options.docker ?? '/usr/bin/docker';
     if (!docker.startsWith('/')) throw new Error('Invalid docker path');
-    const context = JSON.parse(await command([docker,'context','inspect'],dockerEnv,signal));
-    if (!host && (!Array.isArray(context) || !context[0]?.Endpoints?.docker?.Host?.startsWith('unix:///'))) throw new Error('Remote daemon unsupported');
+    const context = host ? undefined : JSON.parse(await command([docker,'context','inspect'],dockerEnv,signal));
+    const endpoint = host ?? (Array.isArray(context) && context.length === 1 ? context[0]?.Endpoints?.docker?.Host : undefined);
+    if (typeof endpoint !== 'string' || !endpoint.startsWith('unix:///') || endpoint.includes('?') || endpoint.includes('#')) throw new Error('Remote daemon unsupported');
+    const socket = endpoint.slice('unix://'.length);
+    pinnedHost = endpoint;
+    dockerEnv.DOCKER_HOST = endpoint;
+    delete dockerEnv.DOCKER_CONTEXT;
     const info = JSON.parse(await command([docker,'info','--format','{{json .}}'],dockerEnv,signal));
     const target = request.platform ?? `${String(info.OSType).toLowerCase()}/${String(info.Architecture).replace(/^x86_64$/,'amd64').replace(/^aarch64$/,'arm64')}`;
     if (!validPlatform(target)) throw new Error('Invalid daemon platform');
@@ -100,16 +130,30 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       let systemDropins:string[] = [];
       try { systemDropins = await readdir('/etc/containers/registries.conf.d'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
       for (const name of systemDropins) if (name.endsWith('.conf')) await writeFile(join(dropins,name),'');
-      const signaturePolicy = join(dir,'policy.json'), signatureDir = join(dir,'signatures'), certDir = options.certDir ?? join(dir,'certs');
-      await writeFile(signaturePolicy, JSON.stringify({default:[{type:'insecureAcceptAnything'}]}));
-      await mkdir(signatureDir);
+      const home = process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir();
+      const userConfig = process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME) ? process.env.XDG_CONFIG_HOME : join(home,'.config');
+      const configPaths = [join(userConfig,'containers','registries.conf'),join(home,'.config','containers','registries.conf'),join(homedir(),'.config','containers','registries.conf'),'/etc/containers/registries.conf'];
+      for (const base of [join(userConfig,'containers','registries.conf.d'),join(home,'.config','containers','registries.conf.d'),join(homedir(),'.config','containers','registries.conf.d'),'/etc/containers/registries.conf.d']) {
+        try { for (const name of await readdir(base)) if (name.endsWith('.conf')) configPaths.push(join(base,name)); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+      }
+      for (const path of new Set(configPaths)) {
+        try {
+          const text = await readFile(path,'utf8');
+          if (/^\s*\[(?:\[?registry(?:\.|\]|\s)|registries\.)/m.test(text)) throw new Error('Custom registry controls unsupported');
+        } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+      }
+      const signaturePolicy = await firstExisting([join(userConfig,'containers','policy.json'),join(home,'.config','containers','policy.json'),'/etc/containers/policy.json']);
+      if (!signaturePolicy) throw new Error('Registry trust policy unavailable');
+      const signatureDir = await firstExisting([join(userConfig,'containers','registries.d'),join(home,'.config','containers','registries.d'),'/etc/containers/registries.d']);
+      const certDir = options.certDir ?? join(dir,'certs');
       if (!options.certDir) await mkdir(certDir);
-      const isolation = ['--registries-conf',registries,'--policy',signaturePolicy,'--registries.d',signatureDir];
-      const skopeoEnv:Record<string,string> = {HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C', XDG_CONFIG_HOME:configHome, XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR || dir};
+      const isolation = ['--registries-conf',registries,'--policy',signaturePolicy,...(signatureDir ? ['--registries.d',signatureDir] : [])];
+      const skopeoEnv:Record<string,string> = {HOME:dir, PATH:'/usr/bin:/bin', LANG:'C', XDG_CONFIG_HOME:configHome, XDG_RUNTIME_DIR:dir};
       const skopeo = options.skopeo ?? '/usr/bin/skopeo';
       if (!skopeo.startsWith('/')) throw new Error('Invalid skopeo path');
       const tls = ['--tls-verify=true', '--cert-dir',certDir];
-      const raw = Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.source}`],skopeoEnv,signal));
+      const raw = Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.pinned ? `${ref.repo}@${ref.pinned}` : ref.source}`],skopeoEnv,signal));
       const topDigest = digest(raw); if (ref.pinned && ref.pinned !== topDigest) throw new IntegrityError('Pinned digest mismatch');
       const top = parse(raw); let selected:Descriptor;
       if (indexes.includes(top.mediaType)) {
@@ -122,6 +166,10 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         if (!manifests.includes(top.mediaType)) throw new Error('Unsupported manifest');
         selected = {digest:topDigest,size:raw.length,mediaType:top.mediaType};
       }
+      const selectedRaw = selected.digest === topDigest ? raw : Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.repo}@${selected.digest}`],skopeoEnv,signal));
+      verify(selectedRaw,selected);
+      const selectedManifest = parse(selectedRaw);
+      if (selectedManifest.schemaVersion !== 2 || !manifests.includes(selectedManifest.mediaType) || selectedManifest.mediaType !== selected.mediaType || !descriptor(selectedManifest.config) || !Array.isArray(selectedManifest.layers) || !selectedManifest.layers.every(descriptor)) throw new IntegrityError('Invalid image manifest');
       await command([skopeo,...isolation,'copy','--preserve-digests','--src-tls-verify=true','--src-cert-dir',certDir,`docker://${ref.repo}@${selected.digest}`,`dir:${stage}`],skopeoEnv,signal);
       const checked = await verifyStage(stage,selected);
       const [os,arch,variant] = target.split('/');
@@ -134,22 +182,30 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
       const artifact = {kind:'oci' as const,id:selected.digest,source:request.source,destination:ref.source.split('@')[0]};
       return {artifact, inspect:async () => [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])], publish:async (s:AbortSignal) => {
-        await verifyStage(stage,selected);
-        const registry = await startStagedRegistry(stage,{digest:selected.digest,mediaType:checked.manifest.mediaType},s);
-        const transport = `${registry.address}/staged/image@${selected.digest}`;
-        let attempted = false, pulled = false;
+        // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
+        const destinationKey = `${ref.repo}:${artifact.destination.slice(artifact.destination.lastIndexOf(':') + 1)}`;
+        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${socket}:${destinationKey}`).digest('hex')}`);
+        await mkdir(lock,{mode:0o700});
         try {
-          let previous:any;
-          try { previous = JSON.parse(await command([docker,'image','inspect',checked.manifest.config.digest],dockerEnv,s)); } catch {}
-          if (Array.isArray(previous) && previous.length && !(previous[0].RepoTags?.length || previous[0].RepoDigests?.length)) throw new Error('Existing untagged image cannot be preserved safely');
-          try { await command([docker,'image','inspect',transport],dockerEnv,s); throw new IntegrityError('Transport reference already exists'); } catch (e) { if (e instanceof IntegrityError) throw e; }
-          attempted = true;
-          await command([docker,'pull',transport],dockerEnv,s);
-          pulled = true;
-          const image = JSON.parse(await command([docker,'image','inspect',transport],dockerEnv,s));
-          if (!Array.isArray(image) || image.length !== 1 || image[0].Id !== checked.manifest.config.digest || !Array.isArray(image[0].RepoDigests) || !image[0].RepoDigests.includes(transport)) throw new IntegrityError('Docker image mismatch');
-          await command([docker,'tag',transport,artifact.destination],dockerEnv,s);
-        } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch (error) { if (pulled) throw error; } } }
+          if (await dockerImage(socket,artifact.destination,s)) throw new Error('Destination tag already exists');
+          await verifyStage(stage,selected);
+          const registry = await startStagedRegistry(stage,{digest:selected.digest,mediaType:checked.manifest.mediaType},s);
+          const transport = `${registry.address}/staged/image@${selected.digest}`;
+          let attempted = false, pulled = false;
+          try {
+            const previous = await dockerImage(socket,checked.manifest.config.digest,s) ?? await dockerImage(socket,selected.digest,s);
+            if (previous && !(previous.RepoTags?.length || previous.RepoDigests?.length)) throw new Error('Existing untagged image cannot be preserved safely');
+            if (await dockerImage(socket,transport,s)) throw new IntegrityError('Transport reference already exists');
+            attempted = true;
+            await command([docker,'pull',transport],dockerEnv,s);
+            pulled = true;
+            const image = JSON.parse(await command([docker,'image','inspect',transport],dockerEnv,s));
+            const entry = Array.isArray(image) && image.length === 1 ? image[0] : null;
+            if (!entry || ![checked.manifest.config.digest,selected.digest].includes(entry.Id) || !Array.isArray(entry.RepoDigests) || !entry.RepoDigests.includes(transport) || entry.Os !== checked.config.os || entry.Architecture !== checked.config.architecture || !Array.isArray(entry.RootFS?.Layers) || JSON.stringify(entry.RootFS.Layers) !== JSON.stringify(checked.config.rootfs?.diff_ids)) throw new IntegrityError('Docker image mismatch');
+            if (await dockerImage(socket,artifact.destination,s)) throw new Error('Destination tag already exists');
+            await command([docker,'tag',transport,artifact.destination],dockerEnv,s);
+          } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch (error) { if (pulled) throw error; } } }
+        } finally { await rm(lock,{recursive:true,force:true}); }
       }, dispose};
     } catch (error) {
       if (error instanceof IntegrityError && !signal.aborted) {

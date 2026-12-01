@@ -21,18 +21,25 @@ export function workingDirectory(cwd: unknown, sessionCwd: string): string | und
   const path = resolve(sessionCwd, (cwd as string | undefined) ?? '.');
   try { return statSync(path).isDirectory() ? path : undefined; } catch { return; }
 }
+function webUrl(source: string, allowHttp: boolean): boolean {
+  if (!/^https?:\/\/[^/?#]+/i.test(source) || /[\s\\\x00-\x1f\x7f]/.test(source) || /%(?![0-9a-f]{2})/i.test(source)) return false;
+  try { const url = new URL(source); return (url.protocol === 'https:' || (allowHttp && url.protocol === 'http:')) && !!url.hostname; } catch { return false; }
+}
 export function https(source: string): boolean {
-  if (!/^https:\/\/[^/?#]+/i.test(source) || /[\s\\\x00-\x1f\x7f]/.test(source)) return false;
-  try { const url = new URL(source); return url.protocol === 'https:' && !!url.hostname; } catch { return false; }
+  return webUrl(source, false);
 }
 export function oci(source: string): boolean {
-  if (source.length > 255) return false;
+  const at = source.indexOf('@');
+  const withoutDigest = at < 0 ? source : source.slice(0, at);
+  const colon = withoutDigest.lastIndexOf(':');
+  const name = colon > withoutDigest.lastIndexOf('/') ? withoutDigest.slice(0, colon) : withoutDigest;
+  if (name.length > 255) return false;
   const pieces = source.split('@');
   if (pieces.length > 2 || (pieces[1] !== undefined && !/^sha256:[a-f0-9]{64}$/.test(pieces[1]))) return false;
   const parts = pieces[0].split('/');
   if (parts.length > 1 && (parts[0] === 'localhost' || /[.:]/.test(parts[0]) || parts[0].startsWith('['))) {
     const registry = parts.shift()!;
-    if (!/^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)(?::[0-9]+)?$/.test(registry)) return false;
+    if (!/^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)(?::[0-9]+)?$/.test(registry)) return false;
   }
   const last = parts.pop();
   if (!last) return false;
@@ -62,8 +69,8 @@ function literal(node: Parser.SyntaxNode): string | undefined {
 
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'];
 const dockerValueOptions = ['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'];
-const gitFlagOptions = ['--bare', '--no-pager', '--paginate', '-p', '-P', '--no-replace-objects', '--no-optional-locks', '--no-lazy-fetch', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
-const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify'];
+const gitFlagOptions = ['--bare', '--no-pager', '--paginate', '-p', '-P', '--no-advice', '--no-replace-objects', '--no-optional-locks', '--no-lazy-fetch', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
+const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify', '--disable-content-trust'];
 function subcommand(executable: string | undefined, args: (string | undefined)[]): string | undefined {
   const values = executable === 'git' ? gitValueOptions : dockerValueOptions;
   const flags = executable === 'git' ? gitFlagOptions : dockerFlagOptions;
@@ -74,6 +81,7 @@ function subcommand(executable: string | undefined, args: (string | undefined)[]
     if (flags.includes(arg)) continue;
     const equal = arg.indexOf('=');
     if (equal > 0 && values.includes(arg.slice(0, equal))) continue;
+    if (executable === 'docker' && equal > 0 && flags.includes(arg.slice(0, equal))) continue;
     if (executable === 'git' && /^-[Cc].+/.test(arg)) continue;
     if (executable === 'docker' && /^-[Hcl].+/.test(arg)) continue;
     return arg;
@@ -97,7 +105,7 @@ export function classify(input: BashInput, sessionCwd: string): Selection {
     const recognized = (executable === 'git' && subcommand(executable, values) === 'clone') || (executable === 'docker' && subcommand(executable, values) === 'pull') || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
     if (!recognized) continue;
     const standalone = commands.length === 1 && command.parent?.type === 'program' && root.namedChildren.filter(n => n.type !== 'comment').length === 1 && !root.children.some(n => n.type === '&' || n.type === ';') && !command.namedChildren.some(n => n.type === 'variable_assignment' || n.type.includes('redirect'));
-    if (standalone && values.length === 2 && ((executable === 'curl' && (first === '--head' || first === '-I')) || (executable === 'wget' && first === '--spider')) && values[1] !== undefined && https(values[1])) continue;
+    if (standalone && values.length === 3 && ((executable === 'curl' && (first === '-q' || first === '--disable') && (values[1] === '--head' || values[1] === '-I')) || (executable === 'wget' && first === '--no-config' && values[1] === '--spider')) && values[2] !== undefined && webUrl(values[2], true)) continue;
     if (!standalone || input.pty || input.async || input.notify || input.name || input.ready) return reject();
     const cwd = workingDirectory(input.cwd, sessionCwd);
     if (!cwd || values.some(v => v === undefined)) return reject();

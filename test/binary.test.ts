@@ -54,6 +54,18 @@ test('signature transport failure requires confirmation rather than invalid sign
   expect(await staged.inspect(new AbortController().signal)).toContainEqual({severity:'confirm',code:'signature-unavailable'}); await staged.dispose();
 }));
 
+test('oversized mandatory signatures block even when a single chunk exceeds metadata limits', async () => fixture(async (_dir, request) => {
+  const {publicKey} = generateKeyPairSync('ed25519');
+  const p = policy(); p.binaries[source] = {publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),signatureUrl:'https://downloads.example.test/tool.sig'};
+  for (const size of [65, 1024 * 1024 + 1]) {
+    const fetcher:typeof fetch = async input => new Response(String(input).endsWith('.sig') ? Buffer.alloc(size) : bytes);
+    const result = await admit(binaryAdapter(p,{fetch:fetcher}),request,opts,audit);
+    expect(result.status).toBe('blocked');
+    expect(result.reasons).toContain('integrity-mismatch');
+    expect(await Bun.file(request.destination).exists()).toBe(false);
+  }
+}));
+
 test('cancellation and quarantine tampering never publish', async () => fixture(async (dir, request) => {
   const p = policy(); p.binaries[source] = {sha256:hash}; const fetcher:typeof fetch = async () => new Response(bytes);
   const controller = new AbortController(); controller.abort(); await expect(binaryAdapter(p,{fetch:fetcher})(request,controller.signal)).rejects.toThrow();

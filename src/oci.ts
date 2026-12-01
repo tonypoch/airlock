@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, open, lstat, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { oci, platform as validPlatform } from './classify';
@@ -73,33 +73,54 @@ async function verifyStage(dir:string, selected:Descriptor) {
     throw new IntegrityError('Staged content unavailable');
   }
 }
-// Docker archives use uncompressed layer tar streams. Never extract archive paths.
-function archiveFiles(data:Buffer):Map<string,Buffer> {
-  const files = new Map<string,Buffer>(); let offset = 0;
-  while (offset + 512 <= data.length) {
-    const h = data.subarray(offset,offset+512); if (h.every(v => v === 0)) return files;
-    const text = (b:Buffer) => b.toString('utf8').replace(/\0.*$/s,'');
-    const name = text(h.subarray(0,100)), prefix = text(h.subarray(345,500));
-    const sizeText = text(h.subarray(124,136)).trim();
-    if (!/^[0-7]+$/.test(sizeText)) throw new Error('Unsupported archive');
-    const size = parseInt(sizeText,8), end = offset + 512 + size;
-    if (!Number.isSafeInteger(size) || end > data.length) throw new Error('Invalid archive');
-    const full = prefix ? `${prefix}/${name}` : name;
-    if (h[156] === 0 || h[156] === 48) { if (!full || files.has(full)) throw new Error('Invalid archive'); files.set(full,data.subarray(offset+512,end)); }
-    offset += 512 + Math.ceil(size/512)*512;
-  }
-  throw new Error('Incomplete archive');
-}
-function verifyArchive(data:Buffer, configBytes:Buffer, config:any) {
-  const files = archiveFiles(data), manifestFile = files.get('manifest.json');
-  if (!manifestFile) throw new Error('Missing archive manifest');
-  let entries:any; try { entries = JSON.parse(manifestFile.toString()); } catch { throw new Error('Invalid archive manifest'); }
+// Hash archive entries in bounded chunks without extracting untrusted paths.
+async function verifyArchive(path:string, configBytes:Buffer, config:any, signal:AbortSignal) {
+  const file = await open(path, 'r');
+  const files = new Map<string,string>();
+  let manifest:Buffer | undefined, offset = 0;
+  const buffer = Buffer.alloc(64 * 1024);
+  const read = async (position:number, length:number) => {
+    if (signal.aborted) throw new Error('Cancelled');
+    let done = 0;
+    while (done < length) {
+      const {bytesRead} = await file.read(buffer, done, length - done, position + done);
+      if (!bytesRead) throw new Error('Incomplete archive');
+      done += bytesRead;
+      if (signal.aborted) throw new Error('Cancelled');
+    }
+  };
+  try {
+    while (true) {
+      await read(offset,512);
+      const h = buffer.subarray(0,512);
+      if (h.every(v => v === 0)) break;
+      const text = (b:Buffer) => b.toString('utf8').replace(/\0.*$/s,'');
+      const name = text(h.subarray(0,100)), prefix = text(h.subarray(345,500));
+      const sizeText = text(h.subarray(124,136)).trim();
+      if (!/^[0-7]+$/.test(sizeText)) throw new Error('Unsupported archive');
+      const size = parseInt(sizeText,8), full = prefix ? `${prefix}/${name}` : name;
+      if (!Number.isSafeInteger(size) || !Number.isSafeInteger(offset + 512 + Math.ceil(size/512)*512)) throw new Error('Invalid archive');
+      const regular = h[156] === 0 || h[156] === 48;
+      if (regular && (!full || files.has(full))) throw new Error('Invalid archive');
+      if (regular && full === 'manifest.json' && size > 16 * 1024 * 1024) throw new Error('Archive manifest too large');
+      const hash = createHash('sha256'), parts:Buffer[] = [];
+      for (let at = 0; at < size;) {
+        const n = Math.min(buffer.length, size - at);
+        await read(offset + 512 + at,n);
+        if (regular) { hash.update(buffer.subarray(0,n)); if (full === 'manifest.json') parts.push(Buffer.from(buffer.subarray(0,n))); }
+        at += n;
+      }
+      if (regular) { files.set(full, `sha256:${hash.digest('hex')}`); if (full === 'manifest.json') manifest = Buffer.concat(parts); }
+      offset += 512 + Math.ceil(size/512)*512;
+    }
+  } finally { await file.close(); }
+  if (!manifest) throw new Error('Missing archive manifest');
+  let entries:any; try { entries = JSON.parse(manifest.toString()); } catch { throw new Error('Invalid archive manifest'); }
   if (!Array.isArray(entries) || entries.length !== 1 || typeof entries[0]?.Config !== 'string' || !Array.isArray(entries[0].Layers) || !entries[0].Layers.every((x:unknown) => typeof x === 'string')) throw new Error('Invalid archive manifest');
-  const archiveConfig = files.get(entries[0].Config);
-  if (!archiveConfig || digest(archiveConfig) !== digest(configBytes)) throw new IntegrityError('Archive config mismatch');
+  if (files.get(entries[0].Config) !== digest(configBytes)) throw new IntegrityError('Archive config mismatch');
   const ids = config.rootfs?.diff_ids;
   if (!Array.isArray(ids) || !ids.every(isDigest) || ids.length !== entries[0].Layers.length) throw new IntegrityError('Invalid rootfs');
-  for (let i=0;i<ids.length;i++) { const layer = files.get(entries[0].Layers[i]); if (!layer) throw new Error('Missing archive layer'); if (digest(layer) !== ids[i]) throw new IntegrityError('Archive layer mismatch'); }
+  for (let i=0;i<ids.length;i++) { const layer = files.get(entries[0].Layers[i]); if (!layer) throw new Error('Missing archive layer'); if (layer !== ids[i]) throw new IntegrityError('Archive layer mismatch'); }
 }
 export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
   return async (request, signal) => {
@@ -131,8 +152,8 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
     if (!validPlatform(target)) throw new Error('Invalid daemon platform');
     const dir = await mkdtemp(join(tmpdir(),'prescan-oci-'));
     const stage = join(dir,'stage'); const archive = join(dir,'scan.tar');
-    let owned = true;
-    const dispose = async () => { if (owned) { owned = false; await rm(dir,{recursive:true,force:true}); } };
+    let owned = true, cleanupFailed = false, committed = false;
+    const dispose = async () => { if (owned) { owned = false; try { await rm(dir,{recursive:true,force:true}); } catch { cleanupFailed = true; } } if (cleanupFailed) throw new Error(committed ? 'Published image cleanup failed' : 'Cleanup failed'); };
     try {
       const registries = join(dir,'registries.conf'); await writeFile(registries,'unqualified-search-registries = []\n');
       const configHome = join(dir,'config');
@@ -218,38 +239,44 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       const checked = await verifyStage(stage,selected);
       const [os,arch,variant] = target.split('/');
       if (checked.config.os !== os || checked.config.architecture !== arch || (variant !== undefined && checked.config.variant !== variant)) throw new IntegrityError('Platform mismatch');
-      let scanSignals:Signal[];
-      try {
-        await command([skopeo,'--registries-conf',registries,'--policy',localPolicy,'copy',`dir:${stage}`,`docker-archive:${archive}:staged:scan`],skopeoEnv,signal);
-        verifyArchive(await readFile(archive),checked.configBytes,checked.config);
-        scanSignals = await (options.scanner ?? trivy)('image',archive,signal);
-      } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
       const artifact = {kind:'oci' as const,id:selected.digest,source:request.source,destination:ref.source.split('@')[0]};
-      return {artifact, inspect:async () => [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])], publish:async (s:AbortSignal) => {
+      return {artifact, inspect:async (s:AbortSignal) => {
+        let scanSignals:Signal[];
+        try {
+          await command([skopeo,'--registries-conf',registries,'--policy',localPolicy,'copy',`dir:${stage}`,`docker-archive:${archive}:staged:scan`],skopeoEnv,s);
+          await verifyArchive(archive,checked.configBytes,checked.config,s);
+          scanSignals = await (options.scanner ?? trivy)('image',archive,s);
+        } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
+        return [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])];
+      }, publish:async (s:AbortSignal) => {
         // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
         const destinationKey = ociDestinationKey(request.source);
-        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${canonicalSocket}:${destinationKey}`).digest('hex')}`);
+        const root = `/tmp/prescan-oci-locks-${process.getuid?.()}`;
+        try { await mkdir(root,{mode:0o700}); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+        const lockRoot = await lstat(root);
+        if (!lockRoot.isDirectory() || lockRoot.isSymbolicLink() || !process.getuid || lockRoot.uid !== process.getuid() || (lockRoot.mode & 0o777) !== 0o700) throw new Error('Invalid lock directory');
+        const lock = join(root,createHash('sha256').update(`${process.getuid()}:${canonicalSocket}:${destinationKey}`).digest('hex'));
         await mkdir(lock,{mode:0o700});
         try {
           if (await inspectImage(artifact.destination,s)) throw new Error('Destination tag already exists');
           await verifyStage(stage,selected);
           const registry = await startStagedRegistry(stage,{digest:selected.digest,mediaType:checked.manifest.mediaType},s);
           const transport = `${registry.address}/staged/image@${selected.digest}`;
-          let attempted = false, pulled = false;
+          let attempted = false;
           try {
             const previous = await inspectImage(checked.manifest.config.digest,s) ?? await inspectImage(selected.digest,s);
             if (previous && !(previous.RepoTags?.length || previous.RepoDigests?.length)) throw new Error('Existing untagged image cannot be preserved safely');
             if (await inspectImage(transport,s)) throw new IntegrityError('Transport reference already exists');
             attempted = true;
             await command([docker,'pull',transport],dockerEnv,s);
-            pulled = true;
             const image = JSON.parse(await command([docker,'image','inspect',transport],dockerEnv,s));
             const entry = Array.isArray(image) && image.length === 1 ? image[0] : null;
             if (!entry || ![checked.manifest.config.digest,selected.digest].includes(entry.Id) || !Array.isArray(entry.RepoDigests) || !entry.RepoDigests.includes(transport) || entry.Os !== checked.config.os || entry.Architecture !== checked.config.architecture || !entry.RootFS || (entry.RootFS.Layers !== undefined && !Array.isArray(entry.RootFS.Layers)) || JSON.stringify(entry.RootFS.Layers ?? []) !== JSON.stringify(checked.config.rootfs?.diff_ids)) throw new IntegrityError('Docker image mismatch');
             if (await inspectImage(artifact.destination,s)) throw new Error('Destination tag already exists');
             await command([docker,'tag',transport,artifact.destination],dockerEnv,s);
-          } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch (error) { if (pulled) throw error; } } }
-        } finally { await rm(lock,{recursive:true,force:true}); }
+            committed = true;
+          } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch { cleanupFailed = true; } } }
+        } finally { try { await rm(lock,{recursive:true,force:true}); } catch { cleanupFailed = true; } }
       }, dispose};
     } catch (error) {
       if (error instanceof IntegrityError && !signal.aborted) {

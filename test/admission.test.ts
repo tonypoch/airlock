@@ -150,6 +150,7 @@ test('confirmation keeps exact destination while audit receives one reversible d
     const result = await admit(adapter, {...request,destination}, {id:'call', confirm:async value => {expect(value.id).toBe(id); expect(value.destination).toBe(destination); return false;}}, audit);
     expect(result.artifact?.destination).toBe(destination);
     const record = JSON.parse(await Bun.file(join(home, 'omp-prescan', 'audit.jsonl')).text());
+    expect(record.timestamp).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
     expect(record.outcome.artifact.destination).toBe(displayText(destination));
     expect(record.outcome.artifact.id).toBe(displayText(id));
     expect(JSON.parse(`"${record.outcome.artifact.destination}"`)).toBe(destination);

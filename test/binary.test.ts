@@ -216,3 +216,13 @@ test('hard signature failure stays blocked on subsequent inspection and publicat
     expect(await Bun.file(request.destination).exists()).toBe(false);
   } finally { await staged.dispose(); }
 }));
+
+test('approval identifies the downloaded bytes by SHA-256', async () => fixture(async (_dir, request) => {
+  let approvedId:string | undefined;
+  const result = await admit(binaryAdapter(policy(),{fetch:async () => new Response(bytes)}),request,
+    {id:'x',confirm:async artifact => { approvedId = artifact.id; return true; }},audit);
+  expect(result.status).toBe('published');
+  expect(approvedId).toBe(`sha256:${hash}`);
+  expect(result.artifact?.id).toBe(`sha256:${hash}`);
+  expect(await Bun.file(request.destination).bytes()).toEqual(new Uint8Array(bytes));
+}));

@@ -27,7 +27,7 @@ async function snapshot(root:string, destination:string | undefined, signal:Abor
     const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
       const directory = await dir.stat();
-      if (relative) entries.push({path:relative,type:'directory',mode:directory.mode & 0o7777});
+      entries.push({path:relative,type:'directory',mode:directory.mode & 0o7777});
       if (target) await mkdir(target, {mode:0o700});
       const base = `/proc/self/fd/${dir.fd}`;
       const names = await readdir(base, {encoding:'buffer'});

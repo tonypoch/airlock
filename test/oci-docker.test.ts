@@ -70,6 +70,15 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await chmod(wrapper,0o700);
     const adapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner});
     await expect(adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
+    const policyFile = join(dir,'.config','containers','policy.json');
+    const allowFile = join(dir,'allow-policy.json');
+    await writeFile(allowFile,JSON.stringify({default:[{type:'insecureAcceptAnything'}]}));
+    const changingSkopeo = join(dir,'changing-skopeo');
+    await writeFile(changingSkopeo,`#!/bin/sh\ncp "${allowFile}" "${policyFile}"\nexec "${join(deps,'usr/bin/skopeo')}" "$@"\n`);
+    await chmod(changingSkopeo,0o700);
+    const changingAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:changingSkopeo,certDir:dir,scanner});
+    await expect(changingAdapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
+    expect(JSON.parse(await readFile(policyFile,'utf8')).default[0].type).toBe('insecureAcceptAnything');
     await writeFile(join(dir,'.config','containers','policy.json'), JSON.stringify({default:[{type:'reject'}],transports:{docker:{[registry]:[{type:'insecureAcceptAnything'}]}}}));
     const mirror = join(dir,'.config','containers','registries.conf.d','mirror.conf');
     await writeFile(mirror,'[[ registry ]]\nprefix = "127.0.0.1"\nlocation = "127.0.0.1:1"\n');
@@ -77,6 +86,12 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await rm(mirror);
     authRequired = true;
     await expect(adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
+    await writeFile(join(dir,'runtime','containers','auth.json'),JSON.stringify({auths:{[registry]:{auth:Buffer.from('fixture:secret').toString('base64')}}}));
+    await mkdir(join(dir,'.docker'),{recursive:true});
+    await writeFile(join(dir,'.docker','config.json'),JSON.stringify({auths:{[registry]:{auth:Buffer.from('fixture:secret').toString('base64')}}}));
+    await writeFile(join(dir,'runtime','containers','auth.json'),JSON.stringify({auths:{'unrelated.test':{auth:Buffer.from('other:secret').toString('base64')}}}));
+    const fallbackStage = await adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    await fallbackStage.dispose();
     await writeFile(join(dir,'runtime','containers','auth.json'),JSON.stringify({auths:{[registry]:{auth:Buffer.from('fixture:secret').toString('base64')}}}));
     const scopedPolicy = join(dir,'.config','containers','policy.json');
     await writeFile(scopedPolicy,JSON.stringify({default:[{type:'insecureAcceptAnything'}],transports:{docker:{[source]:[{type:'reject'}]}}}));
@@ -130,6 +145,13 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
       expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
       expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
     } finally { await firstStage.dispose(); await secondStage.dispose(); }
+    process.env.DOCKER_HOST = `unix://${socketAlias}`;
+    const staleStage = await adapter({kind:'oci',source:concurrentSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    process.env.DOCKER_HOST = host!;
+    await rm(socketAlias);
+    await symlink(join(dir,'key.pem'),socketAlias);
+    try { await expect(staleStage.publish(new AbortController().signal)).rejects.toThrow('Docker daemon socket changed'); }
+    finally { await staleStage.dispose(); }
     const badDocker = join(dir,'docker');
     const transportFile = join(dir,'transport');
     await writeFile(badDocker, `#!/bin/sh\n[ "$1" = --host ] && { export DOCKER_HOST="$2"; shift 2; }\nif [ \"$1\" = pull ]; then printf '%s' \"$2\" > \"${transportFile}\"; fi\ncase \"$1:$2:$3\" in image:inspect:*/staged/image@*) result=$(/usr/bin/docker \"$@\") || exit $?; printf '[{\"Id\":\"${sha(first.config)}\",\"RepoDigests\":[]}]'; exit 0;; esac\nexec /usr/bin/docker \"$@\"\n`);

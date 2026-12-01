@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, randomUUID, verify } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import { mkdtemp, open, readFile, rm, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { dlopen, FFIType, ptr } from 'bun:ffi';
@@ -45,7 +45,7 @@ async function consume(response:Response, limit:number, signal:AbortSignal, acce
 class InvalidSignature extends Error {}
 async function signatureBytes(fetcher:typeof fetch, url:string, signal:AbortSignal):Promise<Uint8Array> {
   const result = await response(fetcher,url,signal);
-  if (result.status === 404 || result.status === 410) throw new InvalidSignature();
+  if (result.status === 404 || result.status === 410 || (result.ok && !result.body)) throw new InvalidSignature();
   const chunks:Uint8Array[] = []; let size = 0;
   await consume(result, MAX_METADATA, signal, async chunk => {size += chunk.byteLength; if (size > 64) throw new InvalidSignature(); chunks.push(chunk);});
   if (size !== 64) throw new InvalidSignature();
@@ -69,20 +69,32 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
     const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(TIMEOUT)]);
     if (signal.aborted) throw new Error('Cancelled');
     if (process.platform !== 'linux') throw new Error('Binary quarantine requires Linux');
-    const parent = await open(dirname(destination), 'r');
+    const parent = await open(dirname(destination), constants.O_RDONLY | constants.O_DIRECTORY);
     let directory:string | undefined;
     let file:FileHandle | undefined;
     try {
+      if (signal.aborted) throw new Error('Cancelled');
       directory = await mkdtemp(join(`/proc/self/fd/${parent.fd}`, '.prescan-'));
+      if (signal.aborted) throw new Error('Cancelled');
       file = await open(join(directory, 'artifact'), 'wx+', 0o600);
+      if (signal.aborted) throw new Error('Cancelled');
       const stagedFile = file;
       const path = `/proc/self/fd/${file.fd}`;
       const hash = createHash('sha256');
-      await consume(await response(services.fetch,request.source,signal), MAX_BINARY, signal, async chunk => {
+      const download = await response(services.fetch,request.source,signal);
+      if (signal.aborted) throw new Error('Cancelled');
+      await consume(download, MAX_BINARY, signal, async chunk => {
         hash.update(chunk);
         let offset = 0;
-        while (offset < chunk.byteLength) { const result = await stagedFile.write(chunk, offset, chunk.byteLength - offset); if (!result.bytesWritten) throw new Error('Write failed'); offset += result.bytesWritten; }
+        while (offset < chunk.byteLength) {
+          if (signal.aborted) throw new Error('Cancelled');
+          const result = await stagedFile.write(chunk, offset, chunk.byteLength - offset);
+          if (signal.aborted) throw new Error('Cancelled');
+          if (!result.bytesWritten) throw new Error('Write failed');
+          offset += result.bytesWritten;
+        }
       });
+      if (signal.aborted) throw new Error('Cancelled');
       const sha256 = hash.digest('hex');
       const entry = Object.hasOwn(policy.binaries, request.source) ? policy.binaries[request.source] : undefined;
       let blocked = !!entry?.sha256 && entry.sha256 !== sha256;
@@ -100,7 +112,7 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
             else {
               let signature:Uint8Array | undefined;
               try { signature = await signatureBytes(services.fetch, entry.signatureUrl, signal); }
-              catch (error) { if (signal.aborted) throw new Error('Cancelled'); if (error instanceof InvalidSignature) { blocked = true; return [sig('block','integrity-mismatch')]; } signals.push(sig('confirm','signature-unavailable')); }
+              catch (error) { if (error instanceof InvalidSignature) { blocked = true; return [sig('block','integrity-mismatch')]; } signals.push(sig('confirm','signature-unavailable')); }
               if (signature) {
                 try {
                   const key = createPublicKey(entry.publicKeyPem);
@@ -123,7 +135,7 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
                   else if (stats.suspicious > 0) signals.push(sig('confirm','suspicious'));
                   else if (!stats.harmless) signals.push(sig('confirm','unknown-hash'));
                 }
-              } catch { if (signal.aborted) throw new Error('Cancelled'); signals.push(sig('confirm','reputation-unavailable')); }
+              } catch { signals.push(sig('confirm','reputation-unavailable')); }
             }
           }
           if (signals.some(item => item.severity === 'block')) blocked = true;

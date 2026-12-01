@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "tree-sitter": "^0.25.1",
+    "tree-sitter-bash": "^0.25.1"
+  }
+}

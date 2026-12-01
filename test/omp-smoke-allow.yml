@@ -1,0 +1,6 @@
+bash:
+  patterns:
+    - match: "printf prescan_native_deny"
+      approval: deny
+tools:
+  approvalMode: yolo

@@ -5,15 +5,21 @@ export type { Artifact, Confirm, Outcome } from './extension';
 export type Signal = {severity:'block'|'confirm'; code:string};
 export type Staged = {artifact:Artifact; inspect(signal:AbortSignal):Promise<Signal[]>; publish(signal:AbortSignal):Promise<void>; dispose():Promise<void>};
 export type Adapter = (request:Download, signal:AbortSignal) => Promise<Staged>;
+// Audit entries contain display-escaped artifact fields and call IDs, not raw Artifact values.
 export type Audit = (entry:{callId:string; kind:Download['kind']; outcome:Outcome}) => Promise<void>;
 export class IntegrityError extends Error {}
 
 const safeText = (value:string) => value.replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 512);
+// JSON string contents are reversible and unambiguous when rendered without quotes.
+export function displayText(value:string):string {
+  return JSON.stringify(value).slice(1, -1).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, char =>
+    char.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
+}
 export function sanitizeSource(source:string):string {
   try { const u = new URL(source); u.username = ''; u.password = ''; u.search = ''; u.hash = ''; return safeText(u.toString()); }
   catch { return safeText(source.split(/[?#]/, 1)[0].replace(/\/\/[^/]*@/g, '//')); }
 }
-const safeArtifact = (a:Artifact):Artifact => ({id:safeText(a.id), source:sanitizeSource(a.source), destination:safeText(a.destination), kind:a.kind});
+const safeArtifact = (a:Artifact):Artifact => ({id:a.id, source:sanitizeSource(a.source), destination:a.destination, kind:a.kind});
 const localCodes:Record<string, true> = Object.fromEntries(['critical-cve', 'secret-found', 'scanner-unavailable', 'unknown-hash', 'untrusted-origin', 'untrusted-provenance', 'reputation-unavailable', 'malicious', 'suspicious', 'signature-unavailable', 'integrity-mismatch', 'inspection-unavailable', 'invalid-signal', 'cancelled', 'admission-error', 'publication-error', 'disposal-error'].map(code => [code, true]));
 export const safeCode = (s:unknown):string => typeof s === 'string' && Object.hasOwn(localCodes, s) ? s : 'invalid-signal';
 
@@ -34,10 +40,11 @@ export async function admitWithTimeouts(adapter:Adapter, request:Download, call:
     finally { clearTimeout(timer); }
   };
   try {
-    if (cancelled()) throw new Error('cancelled');
+    if (cancelled() || typeof call.id !== 'string' || call.id.length > 512 || ('destination' in request && request.destination !== undefined && request.destination.length > 4096)) throw new Error('invalid request');
     const stage = await phase(signal => adapter(request, signal));
     staged = stage.value;
     if (cancelled() || stage.expired) throw new Error('cancelled');
+    if (typeof staged.artifact.id !== 'string' || staged.artifact.id.length > 512 || typeof staged.artifact.destination !== 'string' || staged.artifact.destination.length > 4096) throw new Error('invalid artifact');
     const artifact = safeArtifact(staged.artifact);
     let signals:Signal[];
     try {
@@ -79,6 +86,8 @@ export async function admitWithTimeouts(adapter:Adapter, request:Download, call:
   finally {
     if (staged) { try { await staged.dispose(); } catch { outcome = {...outcome, reasons:[...outcome.reasons, 'disposal-error']}; } }
   }
-  try { await audit({callId:safeText(call.id), kind:request.kind, outcome}); } catch {}
+  const loggedArtifact = outcome.artifact && {...outcome.artifact, id:displayText(outcome.artifact.id), source:displayText(outcome.artifact.source), destination:displayText(outcome.artifact.destination)};
+  const loggedOutcome = {...outcome, ...(loggedArtifact ? {artifact:loggedArtifact} : {})};
+  try { await audit({callId:typeof call.id === 'string' && call.id.length <= 512 ? displayText(call.id) : 'invalid-call-id', kind:request.kind, outcome:loggedOutcome}); } catch {}
   return outcome;
 }

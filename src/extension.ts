@@ -1,5 +1,5 @@
 import { classify, https, oci, platform, workingDirectory, type BashInput, type Download } from './classify';
-import { admit, safeCode, sanitizeSource, type Adapter } from './admission';
+import { admit, displayText, safeCode, sanitizeSource, type Adapter } from './admission';
 import { loadPolicy } from './config';
 import { audit } from './audit';
 import { gitAdapter } from './git';
@@ -11,7 +11,8 @@ export type Confirm = (artifact:Artifact, reasons:readonly string[], signal:Abor
 export type Outcome = {status:'published'|'denied'|'blocked'|'error'; reasons:readonly string[]; artifact?:Artifact};
 export type ExecuteDownload = (request:Download, call:{id:string; signal?:AbortSignal; confirm:Confirm}) => Promise<Outcome>;
 
-type Context = {cwd:string; mode?:string; hasUI?:boolean; ui?: {select(title:string, options:string[], opts:{signal:AbortSignal; timeout:number}): Promise<string | undefined>}};
+type Dialog = {render(width:number):string[]; handleInput(data:string):void; invalidate():void; dispose():void};
+type Context = {cwd:string; mode?:string; hasUI?:boolean; ui?: {custom<T>(factory:(tui:{terminal?:{rows:number}}, theme:unknown, keybindings:unknown, done:(result:T)=>void)=>Dialog, options?:unknown):Promise<T>}};
 type Input = {kind?:unknown; source?:unknown; cwd?:unknown; destination?:unknown; platform?:unknown};
 type StringSchema = {optional():unknown};
 type Builder = {object(properties:Record<string, unknown>):unknown; string():StringSchema};
@@ -28,7 +29,7 @@ function request(input:Input, sessionCwd:string): Download | undefined {
 
 const safeText = (value:string) => value.replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 512);
 function displayArtifact(artifact:Artifact):Artifact {
-  return {id:safeText(artifact.id), kind:artifact.kind, source:sanitizeSource(artifact.source), destination:safeText(artifact.destination)};
+  return {id:displayText(artifact.id), kind:artifact.kind, source:displayText(sanitizeSource(artifact.source)), destination:displayText(artifact.destination)};
 }
 
 export default function prescan(pi:API):void {
@@ -37,7 +38,7 @@ export default function prescan(pi:API):void {
       const policy = await loadPolicy();
       const adapters:Record<Download['kind'], Adapter> = {
         git:gitAdapter(policy),
-        binary:binaryAdapter(policy, {fetch:globalThis.fetch, vtApiKey:process.env.VIRUSTOTAL_API_KEY}),
+        binary:binaryAdapter(policy, {fetch:globalThis.fetch, vtApiKey:process.env.OMP_PRESCAN_VT_API_KEY}),
         oci:ociAdapter(policy),
       };
       return await admit(adapters[download.kind], download, call, audit);
@@ -65,9 +66,39 @@ export function registerPrescan(pi:API, execute:ExecuteDownload):void {
       const confirm:Confirm = async (artifact, reasons, confirmationSignal) => {
         if (confirmationSignal.aborted || ctx.mode !== 'tui' || !ctx.hasUI || !ctx.ui) return false;
         const safe = displayArtifact(artifact);
-        const message = `Approve artifact?\nID: ${safe.id}\nKind: ${safe.kind}\nSource: ${safe.source}\nDestination: ${safe.destination}\nReasons: ${reasons.map(safeCode).join(', ')}`;
-        const answer = await ctx.ui.select(message, ['Deny', 'Approve'], {signal:confirmationSignal, timeout:60_000});
-        return answer === 'Approve' && !confirmationSignal.aborted;
+        const lines = ['Approve artifact?', `ID: ${safe.id}`, `Kind: ${safe.kind}`, `Source: ${safe.source}`, `Destination: ${safe.destination}`, `Reasons: ${reasons.map(safeCode).join(', ')}`, 'Press a to approve; Enter or Escape denies.'].map(line => line.replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
+        try {
+          return await ctx.ui.custom<boolean>((tui, _theme, _keys, done) => {
+            let visible = false;
+            const abort = () => {clearTimeout(timer); confirmationSignal.removeEventListener('abort', abort); done(false);};
+            const timer = setTimeout(abort, 60_000);
+            confirmationSignal.addEventListener('abort', abort, {once:true});
+            if (confirmationSignal.aborted) abort();
+            return {
+              render(width) {
+                const columns = Math.max(1, width - 1);
+                const wrapped = lines.flatMap(line => {
+                  const chunks:string[] = [];
+                  for (let i = 0; i < line.length; i += columns) chunks.push(line.slice(i, i + columns));
+                  return chunks.length ? chunks : [''];
+                });
+                const rows = tui.terminal?.rows ?? process.stdout.rows;
+                visible = Number.isFinite(rows) && wrapped.length <= rows - 10;
+                return visible ? wrapped : ['Artifact details do not fit the terminal; approval unavailable. Press Enter to deny.'].flatMap(line => {
+                  const chunks:string[] = [];
+                  for (let i = 0; i < line.length; i += columns) chunks.push(line.slice(i, i + columns));
+                  return chunks;
+                });
+              },
+              handleInput(data) {
+                if (data === 'a' && visible) done(!confirmationSignal.aborted);
+                else if (data === '\r' || data === '\n' || data === '\x1b' || data === '\x03') done(false);
+              },
+              invalidate() {},
+              dispose() { clearTimeout(timer); confirmationSignal.removeEventListener('abort', abort); },
+            };
+          }, {blocked:{kind:'permission', message:'Approve artifact?'}}) === true && !confirmationSignal.aborted;
+        } catch { return false; }
       };
       const outcome = await execute(download, {id, signal, confirm});
       const status = outcome.status === 'published' || outcome.status === 'denied' || outcome.status === 'blocked' ? outcome.status : 'error';

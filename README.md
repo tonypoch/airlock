@@ -8,11 +8,13 @@ Use Linux with glibc, `/proc`, and Bun (the adapters use Bun FFI and Linux no-re
 
 Git inspection needs `/usr/bin/git` and `/usr/bin/trivy`. OCI inspection needs `/usr/bin/skopeo`, `/usr/bin/docker`, `/usr/bin/trivy`, and a local Docker Engine reachable via a Unix socket. Remote Docker daemons and ambiguous Docker context/host combinations are unsupported. Trivy runs offline with database updates disabled and uses `~/.cache/omp-prescan/trivy`; provision an appropriate Trivy vulnerability database there beforehand. A missing scanner or database yields `scanner-unavailable` and requires explicit confirmation, not a clean scan. Production uses these fixed executable paths, not fixture-injected dependencies. Binary downloads use Bun's HTTPS fetch, with no redirects, and are limited to 100 MiB.
 
+OCI registry access uses an isolated Skopeo configuration and HOME: implicit user registry authentication is not inherited. Registry-specific configuration, custom registry certificate directories and other host registry controls are unsupported and fail closed rather than being silently reused. The containers image policy required by Skopeo must be installed. The local Docker daemon must be able to reach the staging registry on the host loopback interface; a daemon in a different network namespace may not be able to publish.
+
 ```sh
 omp --extension ./src/extension.ts
 ```
 
-Configure OMP's independent `tools.approval.prescan_download` setting according to your preferred native tool-approval policy. This gate is separate from Prescan's artifact-specific confirmation and does not change `tools.approval.bash` or replace native Bash approval. A Prescan confirmation appears only in the actual TUI, shows sanitized artifact identity, source, destination and local reasons, defaults to denial, and expires after 60 seconds. Headless, print, JSON, RPC, cancellation, timeout, and dismissal cannot approve an unknown artifact. A clean artifact may publish without this additional confirmation. Integrity failures block publication.
+Configure OMP's independent `tools.approval.prescan_download` setting according to your preferred native tool-approval policy. This gate is separate from Prescan's artifact-specific confirmation and does not change `tools.approval.bash` or replace native Bash approval. A local-only Prescan confirmation appears only in the actual TUI, shows sanitized artifact identity, source, destination and local reasons, requires pressing `a` to approve, and expires after 60 seconds; Enter and Escape deny. If the full details do not fit in the terminal, approval is unavailable. Headless, print, JSON, RPC, cancellation, timeout, and dismissal cannot approve an unknown artifact. A clean artifact may publish without this additional confirmation. Integrity failures block publication.
 
 ## Policy
 
@@ -32,7 +34,7 @@ Optional policy is `$XDG_CONFIG_HOME/omp-prescan/policy.json`, or `~/.config/omp
 }
 ```
 
-Git origins are exact HTTPS origins; registry entries are registry hosts including any port. Binary keys are exact HTTPS URLs. A binary may specify a lowercase SHA-256 pin, or both `publicKeyPem` (an Ed25519 public key in PEM form) and `signatureUrl` (HTTPS URL for the raw 64-byte signature), or both mechanisms. A hash or signature mismatch blocks publication; incomplete signature configuration also blocks. An unpinned binary requires confirmation. `private: true` and exact `reputation.privateOrigins` prevent reputation requests for matching binaries/origins. When `reputation.enabled` is true, set `VIRUSTOTAL_API_KEY` in the OMP process environment for the hash-only VirusTotal lookup; missing credentials or an unavailable service requires confirmation. Never place private keys in the policy. Trusting an origin is not a vulnerability or integrity guarantee.
+Git origins are exact HTTPS origins; registry entries are registry hosts including any port. Binary keys are exact HTTPS URLs. A binary may specify a lowercase SHA-256 pin, or both `publicKeyPem` (an Ed25519 public key in PEM form) and `signatureUrl` (HTTPS URL for the raw 64-byte signature), or both mechanisms. A hash or signature mismatch blocks publication; incomplete signature configuration also blocks. An unpinned binary requires confirmation. `private: true` and exact `reputation.privateOrigins` prevent reputation requests for matching binaries/origins. When `reputation.enabled` is true, set `OMP_PRESCAN_VT_API_KEY` in the OMP process environment for the hash-only VirusTotal lookup; missing credentials or an unavailable service requires confirmation. Never place private keys in the policy. Trusting an origin is not a vulnerability or integrity guarantee.
 
 ## Tool requests
 
@@ -48,7 +50,7 @@ Call the tool with structured arguments, for example:
 
 The Bash hook recognizes direct `git clone HTTPS_URL [DEST]`, `docker pull [--platform PLATFORM] IMAGE`, `curl -o DEST HTTPS_URL`, and `wget -O DEST HTTPS_URL` forms and blocks them with guidance to use the separate tool. Other detected clone/pull/download forms, compound shell commands containing them, dynamic arguments, and unsupported options fail closed. Explicit `curl -q --head URL` and `wget --no-config --spider --max-redirect=0 URL` metadata probes are exceptions. Parser failure also blocks Bash. Ordinary non-download Bash commands retain OMP's native behavior and approval policy.
 
-This lexical hook does not intercept every possible downloader, arbitrary scripts, alternate executables, other tools, or indirect network activity; use OS/container network controls for enforcement against untrusted code. Scanner findings and untrusted provenance are not proof that an artifact is safe. OCI staging resolves and verifies descriptors before publishing the chosen image to the local daemon; registry credentials and production network access remain subject to the external tools' configuration.
+This lexical hook does not intercept every possible downloader, arbitrary scripts, alternate executables, other tools, or indirect network activity; use OS/container network controls for enforcement against untrusted code. Scanner findings and untrusted provenance are not proof that an artifact is safe. OCI staging resolves and verifies descriptors before publishing the chosen image to the local daemon; private registries requiring implicit credentials are unsupported.
 
 ## Audit and diagnostics
 

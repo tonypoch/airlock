@@ -18,41 +18,66 @@ const localCodes:Record<string, true> = Object.fromEntries(['critical-cve', 'sec
 export const safeCode = (s:unknown):string => typeof s === 'string' && Object.hasOwn(localCodes, s) ? s : 'invalid-signal';
 
 export async function admit(adapter:Adapter, request:Download, call:{id:string; signal?:AbortSignal; confirm:Confirm}, audit:Audit):Promise<Outcome> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (call.signal?.aborted) abort(); else call.signal?.addEventListener('abort', abort, {once:true});
-  const timer = setTimeout(abort, 60_000);
-  const signal = controller.signal;
+  return admitWithTimeouts(adapter, request, call, audit, {phaseMs:60_000, confirmMs:60_000});
+}
+
+// Separate timing injection keeps phase-deadline tests independent of real 60-second waits.
+export async function admitWithTimeouts(adapter:Adapter, request:Download, call:{id:string; signal?:AbortSignal; confirm:Confirm}, audit:Audit, timeouts:{phaseMs:number; confirmMs:number}):Promise<Outcome> {
   let staged:Staged | undefined;
   let outcome:Outcome = {status:'error', reasons:['admission-error']};
-  const bounded = <T>(promise:Promise<T>):Promise<T> => new Promise((resolve, reject) => {
-    if (signal.aborted) { reject(new Error('aborted')); return; }
-    const onAbort = () => reject(new Error('aborted'));
-    signal.addEventListener('abort', onAbort, {once:true});
-    promise.then(value => {signal.removeEventListener('abort', onAbort); resolve(value);}, error => {signal.removeEventListener('abort', onAbort); reject(error);});
-  });
+  const cancelled = () => call.signal?.aborted === true;
+  const phase = async <T>(action:(signal:AbortSignal) => Promise<T>):Promise<{value:T; expired:boolean}> => {
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), timeouts.phaseMs);
+    const signal = call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal;
+    try { const value = await action(signal); return {value, expired:deadline.signal.aborted}; }
+    finally { clearTimeout(timer); }
+  };
   try {
-    if (signal.aborted) throw new Error('aborted');
-    const staging = adapter(request, signal);
-    staging.then(value => {if (signal.aborted && value !== staged) void value.dispose().catch(() => {});}, () => {});
-    staged = await bounded(staging);
+    if (cancelled()) throw new Error('cancelled');
+    const stage = await phase(signal => adapter(request, signal));
+    staged = stage.value;
+    if (cancelled() || stage.expired) throw new Error('cancelled');
     const artifact = safeArtifact(staged.artifact);
     let signals:Signal[];
-    try { signals = await bounded(staged.inspect(signal)); if (!Array.isArray(signals) || signals.some(s => !s || !['block','confirm'].includes(s.severity) || typeof s.code !== 'string')) throw new Error('invalid'); }
-    catch { if (signal.aborted) throw new Error('aborted'); signals = [{severity:'confirm',code:'inspection-unavailable'}]; }
+    try {
+      const inspection = await phase(signal => staged!.inspect(signal));
+      if (cancelled()) throw new Error('cancelled');
+      if (inspection.expired) throw new Error('inspection timeout');
+      signals = inspection.value;
+      if (!Array.isArray(signals) || signals.some(s => !s || !['block','confirm'].includes(s.severity) || typeof s.code !== 'string')) throw new Error('invalid');
+    } catch { if (cancelled()) throw new Error('cancelled'); signals = [{severity:'confirm',code:'inspection-unavailable'}]; }
     const reasons = [...new Set(signals.map(s => safeCode(s.code)))];
     if (signals.some(s => s.severity === 'block')) outcome = {status:'blocked', reasons, artifact};
-    else if (signals.length && !(await bounded(call.confirm(artifact, reasons, signal)))) outcome = {status:'denied', reasons, artifact};
     else {
-      if (signal.aborted) throw new Error('aborted');
-      try { await bounded(staged.publish(signal)); outcome = {status:'published', reasons, artifact}; }
-      catch (error) { outcome = {status:error instanceof IntegrityError ? 'blocked' : 'error', reasons:[error instanceof IntegrityError ? 'integrity-mismatch' : 'publication-error'], artifact}; }
+      let approved = signals.length === 0;
+      if (!approved && !cancelled()) {
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(), Math.min(timeouts.confirmMs, 60_000));
+        const signal = call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal;
+        const aborted = Promise.withResolvers<boolean>();
+        const onAbort = () => aborted.resolve(false);
+        signal.addEventListener('abort', onAbort, {once:true});
+        if (signal.aborted) onAbort();
+        try {
+          const confirmation = Promise.resolve().then(() => signal.aborted ? false : call.confirm(artifact, reasons, signal));
+          approved = await Promise.race([confirmation, aborted.promise]) && !signal.aborted;
+        } finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); deadline.abort(); }
+      }
+      if (cancelled()) throw new Error('cancelled');
+      if (!approved) outcome = {status:'denied', reasons, artifact};
+      else {
+        try {
+          if (cancelled()) throw new Error('cancelled');
+          await phase(signal => staged!.publish(signal));
+          outcome = {status:'published', reasons, artifact};
+        } catch (error) { outcome = {status:error instanceof IntegrityError ? 'blocked' : 'error', reasons:[error instanceof IntegrityError ? 'integrity-mismatch' : cancelled() ? 'cancelled' : 'publication-error'], artifact}; }
+      }
     }
-  } catch { outcome = {status:'error', reasons:[signal.aborted ? 'cancelled' : 'admission-error']}; }
+  } catch { outcome = {status:'error', reasons:[cancelled() ? 'cancelled' : 'admission-error']}; }
   finally {
-    clearTimeout(timer); call.signal?.removeEventListener('abort', abort); controller.abort();
-    if (staged) { try { await staged.dispose(); } catch { if (outcome.status === 'published') outcome = {status:'error', reasons:['disposal-error']}; } }
+    if (staged) { try { await staged.dispose(); } catch { outcome = {...outcome, reasons:[...outcome.reasons, 'disposal-error']}; } }
   }
-  try { await audit({callId:safeText(call.id), kind:request.kind, outcome}); } catch { /* Audit failure cannot expose untrusted errors. */ }
+  try { await audit({callId:safeText(call.id), kind:request.kind, outcome}); } catch {}
   return outcome;
 }

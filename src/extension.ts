@@ -12,6 +12,7 @@ export type Outcome = {status:'published'|'denied'|'blocked'|'error'; reasons:re
 export type ExecuteDownload = (request:Download, call:{id:string; signal?:AbortSignal; confirm:Confirm}) => Promise<Outcome>;
 
 type Dialog = {render(width:number):string[]; handleInput(data:string):void; invalidate():void; dispose():void};
+type OverlayHandle = {isFocused?():boolean; getBounds?():{width:number; height:number}|undefined};
 type Context = {cwd:string; mode?:string; hasUI?:boolean; ui?: {custom<T>(factory:(tui:{terminal?:{rows:number}}, theme:unknown, keybindings:unknown, done:(result:T)=>void)=>Dialog, options?:unknown):Promise<T>}};
 type Input = {kind?:unknown; source?:unknown; cwd?:unknown; destination?:unknown; platform?:unknown};
 type StringSchema = {optional():unknown};
@@ -51,6 +52,7 @@ export default function prescan(pi:API):void {
 }
 
 export function registerPrescan(pi:API, execute:ExecuteDownload):void {
+  let confirmationTail:Promise<void> = Promise.resolve();
   pi.on('tool_call', (event, ctx) => {
     if (event.toolName !== 'bash') return;
     const result = classify(event.input as BashInput, ctx.cwd);
@@ -65,12 +67,29 @@ export function registerPrescan(pi:API, execute:ExecuteDownload):void {
       if (!download) throw new Error('Invalid download request');
       const confirm:Confirm = async (artifact, reasons, confirmationSignal) => {
         if (confirmationSignal.aborted || ctx.mode !== 'tui' || !ctx.hasUI || !ctx.ui) return false;
-        const safe = displayArtifact(artifact);
-        const lines = ['Approve artifact?', `ID: ${safe.id}`, `Kind: ${safe.kind}`, `Source: ${safe.source}`, `Destination: ${safe.destination}`, `Reasons: ${reasons.map(safeCode).join(', ')}`, 'Press a to approve; Enter or Escape denies.'].map(line => line.replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
+        const previous = confirmationTail;
+        const slot = Promise.withResolvers<void>();
+        confirmationTail = previous.then(() => slot.promise);
+        const cancelled = Promise.withResolvers<void>();
+        const onAbort = () => cancelled.resolve();
+        confirmationSignal.addEventListener('abort', onAbort, {once:true});
         try {
-          return await ctx.ui.custom<boolean>((tui, _theme, _keys, done) => {
-            let visible = false;
-            const abort = () => {clearTimeout(timer); confirmationSignal.removeEventListener('abort', abort); done(false);};
+          if (confirmationSignal.aborted) return false;
+          await Promise.race([previous, cancelled.promise]);
+          if (confirmationSignal.aborted) return false;
+          const safe = displayArtifact(artifact);
+          const lines = ['Approve artifact?', `ID: ${safe.id}`, `Kind: ${safe.kind}`, `Source: ${safe.source}`, `Destination: ${safe.destination}`, `Reasons: ${reasons.map(safeCode).join(', ')}`, 'Press a to approve; Enter or Escape denies.'].map(line => line.replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
+          let handle:OverlayHandle | undefined;
+          return await ctx.ui.custom<boolean>((_tui, _theme, _keys, done) => {
+            let requiredHeight = Infinity, requiredWidth = Infinity, renderedRows = 0, renderedColumns = 0, settled = false;
+            const finish = (approved:boolean) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              confirmationSignal.removeEventListener('abort', abort);
+              done(approved);
+            };
+            const abort = () => finish(false);
             const timer = setTimeout(abort, 60_000);
             confirmationSignal.addEventListener('abort', abort, {once:true});
             if (confirmationSignal.aborted) abort();
@@ -82,23 +101,23 @@ export function registerPrescan(pi:API, execute:ExecuteDownload):void {
                   for (let i = 0; i < line.length; i += columns) chunks.push(line.slice(i, i + columns));
                   return chunks.length ? chunks : [''];
                 });
-                const rows = tui.terminal?.rows ?? process.stdout.rows;
-                visible = Number.isFinite(rows) && wrapped.length <= rows - 10;
-                return visible ? wrapped : ['Artifact details do not fit the terminal; approval unavailable. Press Enter to deny.'].flatMap(line => {
-                  const chunks:string[] = [];
-                  for (let i = 0; i < line.length; i += columns) chunks.push(line.slice(i, i + columns));
-                  return chunks;
-                });
+                requiredHeight = wrapped.length;
+                requiredWidth = width;
+                renderedRows = process.stdout.rows;
+                renderedColumns = process.stdout.columns;
+                return wrapped;
               },
               handleInput(data) {
-                if (data === 'a' && visible) done(!confirmationSignal.aborted);
-                else if (data === '\r' || data === '\n' || data === '\x1b' || data === '\x03') done(false);
+                const bounds = handle?.getBounds?.() ?? (handle && renderedColumns === requiredWidth && process.stdout.columns === renderedColumns && process.stdout.rows === renderedRows && renderedRows > 0 ? {width:renderedColumns, height:renderedRows} : undefined);
+                if (data === 'a' && (handle?.isFocused?.() ?? !!handle) && bounds && bounds.width >= requiredWidth && bounds.height >= requiredHeight) finish(!confirmationSignal.aborted);
+                else if (data === '\r' || data === '\n' || data === '\x1b' || data === '\x03') finish(false);
               },
-              invalidate() {},
-              dispose() { clearTimeout(timer); confirmationSignal.removeEventListener('abort', abort); },
+              invalidate() { requiredHeight = Infinity; requiredWidth = Infinity; },
+              dispose() { finish(false); },
             };
-          }, {blocked:{kind:'permission', message:'Approve artifact?'}}) === true && !confirmationSignal.aborted;
+          }, {overlay:true, overlayOptions:{width:'100%', maxHeight:'100%', anchor:'top-left', margin:0}, onHandle:(value:OverlayHandle) => {handle = value;}, blocked:{kind:'permission', message:'Approve artifact?'}}) === true && !confirmationSignal.aborted;
         } catch { return false; }
+        finally {confirmationSignal.removeEventListener('abort', onAbort); slot.resolve();}
       };
       const outcome = await execute(download, {id, signal, confirm});
       const status = outcome.status === 'published' || outcome.status === 'denied' || outcome.status === 'blocked' ? outcome.status : 'error';

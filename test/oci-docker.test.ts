@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { createServer, connect, type Server } from 'node:net';
-import { ociAdapter } from '../src/oci';
+import { ociAdapter as createOciAdapter } from '../src/oci';
 import { interpretTrivy } from '../src/trivy';
 import { admit, admitWithTimeouts, IntegrityError } from '../src/admission';
 
@@ -31,6 +31,7 @@ async function exec(argv:string[], env:Record<string,string>) {
 test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned publication to an isolated daemon', async () => {
   if (!host!.startsWith('unix:///')) throw new Error('test daemon must be an explicit Unix socket');
   const dir = await mkdtemp(join(tmpdir(),'oci-docker-test-'));
+  const ociAdapter = (policy:Parameters<typeof createOciAdapter>[0], options:NonNullable<Parameters<typeof createOciAdapter>[1]>) => createOciAdapter(policy,{...options,accountHome:dir});
   const env = {HOME:dir,PATH:'/usr/bin:/bin',LANG:'C',DOCKER_HOST:host!,DOCKER_API_VERSION:'1.56'};
   const before = {...process.env}; let server:ReturnType<typeof Bun.serve> | undefined;
   try {
@@ -199,14 +200,23 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await symlink(dir,lockRoot);
     try { await expect(beforeRestart.publish(new AbortController().signal)).rejects.toThrow('Invalid lock directory'); }
     finally { await rm(lockRoot); await mkdir(lockRoot,{mode:0o700}); }
+    const unsafe = join(dir,'unsafe');
+    await mkdir(join(unsafe,'home'),{recursive:true});
+    await chmod(unsafe,0o777);
+    const unsafeAdapter = createOciAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner,accountHome:join(unsafe,'home')});
+    const unsafeStage = await unsafeAdapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    try { await expect(unsafeStage.publish(new AbortController().signal)).rejects.toThrow('Invalid lock directory'); } finally { await unsafeStage.dispose(); }
     try {
       await mkdir(lock);
       try {
         process.env.TMPDIR = join(dir,'one');
+        process.env.HOME = join(dir,'one');
         await expect(beforeRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
         process.env.TMPDIR = join(dir,'two');
+        process.env.HOME = join(dir,'two');
         await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
         if (before.TMPDIR === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before.TMPDIR;
+        process.env.HOME = dir;
       } finally { await rm(lock,{recursive:true,force:true}); }
       await beforeRestart.publish(new AbortController().signal);
       await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('Destination tag already exists');

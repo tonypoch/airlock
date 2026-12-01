@@ -262,6 +262,8 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         }
         if (!account || !isAbsolute(account) || account.split('/').some(part => part === '.' || part === '..')) throw new Error('Invalid lock directory');
         let root = '/';
+        const filesystemRoot = await lstat(root);
+        if (!filesystemRoot.isDirectory() || filesystemRoot.isSymbolicLink() || (filesystemRoot.uid !== 0 && filesystemRoot.uid !== uid) || (filesystemRoot.mode & 0o022)) throw new Error('Invalid lock directory');
         for (const component of account.split('/').filter(Boolean)) {
           root = join(root,component);
           const entry = await lstat(root);

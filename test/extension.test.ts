@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import prescan, { registerPrescan } from '../src/extension';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll } from 'bun:test';
@@ -8,6 +8,20 @@ import { afterAll } from 'bun:test';
 const work = mkdtempSync(join(tmpdir(), 'prescan-extension-'));
 mkdirSync(join(work, 'dir'));
 afterAll(() => rmSync(work, {recursive:true, force:true}));
+
+type TestDialog = {render(width:number):string[]; handleInput(data:string):void; dispose():void};
+type TestFactory = (tui:unknown, theme:unknown, keys:unknown, done:(result:boolean)=>void)=>TestDialog;
+function localDialog(key:string, observed?:string[][]) {
+  return {custom:async (factory:TestFactory) => {
+    let result = false;
+    const dialog = factory({terminal:{rows:45}}, {}, {}, value => {result = value;});
+    const lines = dialog.render(120);
+    observed?.push(lines);
+    dialog.handleInput(key);
+    dialog.dispose();
+    return result;
+  }};
+}
 
 test('registers a separate protected tool and a blocking Bash hook', () => {
   const handlers: Record<string, unknown> = {};
@@ -26,7 +40,7 @@ test('only valid structured calls execute, with call identity and confirmation f
   const pi = {on: () => {}, registerTool: (tool: NonNullable<typeof registered>) => {registered = tool;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   registerPrescan(pi, async (download, call) => { received.push([download, call.id, await call.confirm({id:'a',kind:'git',source:'safe',destination:'safe'}, ['unknown-hash'], new AbortController().signal)]); return {status:'published', reasons:['https://example.test/?secret=token'], artifact:{id:'private',kind:'git',source:'https://example.test/?secret=token',destination:'/private'}}; });
   if (!registered) throw new Error('tool not registered');
-  const ctx = {cwd:work, mode:'tui', hasUI:true, ui:{select:async () => 'Approve'}};
+  const ctx = {cwd:work, mode:'tui', hasUI:true, ui:localDialog('a')};
   await expect(registered.execute('bad', {kind:'git',source:'http://bad'}, undefined, undefined, ctx)).rejects.toThrow();
   await expect(registered.execute('bad', {kind:'git',source:'https:example.test/a'}, undefined, undefined, ctx)).rejects.toThrow();
   await expect(registered.execute('bad', {kind:'oci',source:'alpine',destination:'x'}, undefined, undefined, ctx)).rejects.toThrow();
@@ -46,8 +60,8 @@ test('confirmation is TUI-only, defaults to denial, and displays sanitized ident
     return {status:approved ? 'published' : 'denied', reasons:['unknown-hash']};
   });
   if (!tool) throw new Error('tool not registered');
-  const calls:unknown[][] = [];
-  const ui = {select:async (...args:unknown[]) => {calls.push(args); return 'Deny';}};
+  const calls:string[][] = [];
+  const ui = localDialog('\r', calls);
   const input = {kind:'binary',source:'https://example.test/file',destination:'target'};
   for (const mode of ['print','rpc','json']) {
     expect(await tool.execute('id', input, undefined, undefined, {cwd:work, mode, hasUI:true, ui})).toMatchObject({isError:true});
@@ -55,16 +69,34 @@ test('confirmation is TUI-only, defaults to denial, and displays sanitized ident
   expect(calls).toHaveLength(0);
   expect(await tool.execute('id', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui})).toMatchObject({isError:true});
   expect(calls).toHaveLength(1);
-  const [title, options, opts] = calls[0] as [string, string[], {signal:AbortSignal; timeout:number}];
+  const title = calls[0].join('\n');
   expect(title).toContain('unknown-hash');
   expect(title).toContain('example.test/file');
   expect(title).toContain('/tmp/file');
   expect(title).not.toContain('pass');
   expect(title).not.toContain('hidden');
   expect(title).not.toContain('\x1b');
-  expect(options).toEqual(['Deny','Approve']);
-  expect(opts.signal).toBeInstanceOf(AbortSignal);
-  expect(opts.timeout).toBe(60_000);
+  expect(title).toContain('Press a to approve');
+});
+
+test('dialog abort and insufficient terminal space cannot approve', async () => {
+  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
+  const controller = new AbortController();
+  registerPrescan(pi, async (_request, call) => ({status:await call.confirm({id:'sha256:abc',kind:'binary',source:'https://example.test/a',destination:'/long/target'}, ['unknown-hash'], controller.signal) ? 'published' : 'denied', reasons:[]}));
+  if (!tool) throw new Error('tool not registered');
+  const input = {kind:'binary',source:'https://example.test/a',destination:'target'};
+  const custom = (abort:boolean) => async (factory:TestFactory) => {
+    let result = false;
+    const dialog = factory({terminal:{rows:abort ? 45 : 10}}, {}, {}, value => {result = value;});
+    dialog.render(80);
+    if (abort) controller.abort();
+    dialog.handleInput('a');
+    dialog.dispose();
+    return result;
+  };
+  expect(await tool.execute('small', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:{custom:custom(false)}})).toMatchObject({isError:true});
+  expect(await tool.execute('abort', input, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:{custom:custom(true)}})).toMatchObject({isError:true});
 });
 
 test('default factory denies unknown binaries outside TUI and publishes only after explicit approval', async () => {
@@ -77,13 +109,13 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
     prescan(pi);
     if (!tool) throw new Error('tool not registered');
     let prompts = 0;
-    const ui = {select:async (_title:string, _options:string[], opts:{signal:AbortSignal}) => {prompts++; expect(opts.signal).toBeDefined(); return 'Approve';}};
+    const ui = {custom:async (factory:TestFactory) => {prompts++; return localDialog('a').custom(factory);}};
     const input = {kind:'binary', source:'https://example.test/unknown', destination:'denied'};
     const denied = await tool.execute('headless', input, undefined, undefined, {cwd:work, mode:'print', hasUI:true, ui});
     expect(denied).toMatchObject({isError:true});
     expect(prompts).toBe(0);
     expect(await Bun.file(join(work, 'denied')).exists()).toBe(false);
-    const refused = await tool.execute('refused', {...input, destination:'refused'}, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:{select:async () => undefined}});
+    const refused = await tool.execute('refused', {...input, destination:'refused'}, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui:localDialog('\r')});
     expect(refused).toMatchObject({isError:true});
     expect(await Bun.file(join(work, 'refused')).exists()).toBe(false);
     const allowed = await tool.execute('allowed', {...input, destination:'allowed'}, undefined, undefined, {cwd:work, mode:'tui', hasUI:true, ui});
@@ -94,5 +126,35 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
     globalThis.fetch = oldFetch;
     if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
     if (oldState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = oldState;
+  }
+});
+
+test('default factory passes the configured Prescan reputation key to the real adapter', async () => {
+  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
+  const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.OMP_PRESCAN_VT_API_KEY;
+  const config = join(work, 'vt-config');
+  mkdirSync(join(config, 'omp-prescan'), {recursive:true});
+  writeFileSync(join(config, 'omp-prescan', 'policy.json'), JSON.stringify({reputation:{enabled:true}}));
+  process.env.XDG_CONFIG_HOME = config; process.env.XDG_STATE_HOME = join(work, 'state'); process.env.OMP_PRESCAN_VT_API_KEY = 'fixture-key';
+  let suppliedKey:string | null = null;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).startsWith('https://www.virustotal.com/')) {
+      suppliedKey = new Headers(init?.headers).get('x-apikey');
+      return Response.json({data:{attributes:{last_analysis_stats:{malicious:0,suspicious:0,harmless:1}}}});
+    }
+    return new Response('fixture');
+  }) as typeof fetch;
+  try {
+    prescan(pi);
+    if (!tool) throw new Error('tool not registered');
+    await tool.execute('vt', {kind:'binary',source:'https://example.test/fixture',destination:'vt-output'}, undefined, undefined, {cwd:work, mode:'print', hasUI:false});
+    expect(suppliedKey).toBe('fixture-key');
+    expect(await Bun.file(join(work, 'vt-output')).exists()).toBe(false);
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
+    if (oldState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = oldState;
+    if (oldKey === undefined) delete process.env.OMP_PRESCAN_VT_API_KEY; else process.env.OMP_PRESCAN_VT_API_KEY = oldKey;
   }
 });

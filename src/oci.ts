@@ -251,10 +251,16 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       }, publish:async (s:AbortSignal) => {
         // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
         const destinationKey = ociDestinationKey(request.source);
-        const root = `/tmp/prescan-oci-locks-${process.getuid?.()}`;
-        try { await mkdir(root,{mode:0o700}); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
-        const lockRoot = await lstat(root);
-        if (!lockRoot.isDirectory() || lockRoot.isSymbolicLink() || !process.getuid || lockRoot.uid !== process.getuid() || (lockRoot.mode & 0o777) !== 0o700) throw new Error('Invalid lock directory');
+        if (!process.getuid) throw new Error('Invalid lock directory');
+        let root = home;
+        const homeEntry = await lstat(root);
+        if (!homeEntry.isDirectory() || homeEntry.isSymbolicLink() || homeEntry.uid !== process.getuid() || (homeEntry.mode & 0o022)) throw new Error('Invalid lock directory');
+        for (const component of ['.local','state','omp-prescan','oci-locks']) {
+          root = join(root,component);
+          try { await mkdir(root,{mode:0o700}); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+          const entry = await lstat(root);
+          if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== process.getuid() || (entry.mode & 0o022)) throw new Error('Invalid lock directory');
+        }
         const lock = join(root,createHash('sha256').update(`${process.getuid()}:${canonicalSocket}:${destinationKey}`).digest('hex'));
         await mkdir(lock,{mode:0o700});
         try {

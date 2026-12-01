@@ -193,12 +193,20 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await rm(relayPath,{force:true});
     relay = await listenRelay();
     const afterRestart = await adapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
-    const lock = join('/tmp',`prescan-oci-locks-${process.getuid?.()}`,createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex'));
+    const lockRoot = join(dir,'.local','state','omp-prescan','oci-locks');
+    const lock = join(lockRoot,createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex'));
+    await rm(lockRoot,{recursive:true});
+    await symlink(dir,lockRoot);
+    try { await expect(beforeRestart.publish(new AbortController().signal)).rejects.toThrow('Invalid lock directory'); }
+    finally { await rm(lockRoot); await mkdir(lockRoot,{mode:0o700}); }
     try {
       await mkdir(lock);
       try {
+        process.env.TMPDIR = join(dir,'one');
         await expect(beforeRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
+        process.env.TMPDIR = join(dir,'two');
         await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
+        if (before.TMPDIR === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before.TMPDIR;
       } finally { await rm(lock,{recursive:true,force:true}); }
       await beforeRestart.publish(new AbortController().signal);
       await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('Destination tag already exists');
@@ -236,5 +244,5 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     const blocked = await admit(tamperAdapter,{kind:'oci',source:tamperSource,cwd:dir,platform:'linux/amd64'},{id:'tamper',confirm:async () => true},async () => {});
     expect(blocked.status).toBe('blocked');
     await expect(exec(['/usr/bin/docker','image','inspect',tamperSource],env)).rejects.toThrow();
-  } finally { server?.stop(true); for (const key of ['HOME','XDG_CONFIG_HOME','XDG_RUNTIME_DIR','DOCKER_HOST','DOCKER_API_VERSION','DOCKER_CONTEXT']) { if (before[key] === undefined) delete process.env[key]; else process.env[key]=before[key]; } await rm(dir,{recursive:true,force:true}); }
+  } finally { server?.stop(true); for (const key of ['HOME','TMPDIR','XDG_CONFIG_HOME','XDG_RUNTIME_DIR','DOCKER_HOST','DOCKER_API_VERSION','DOCKER_CONTEXT']) { if (before[key] === undefined) delete process.env[key]; else process.env[key]=before[key]; } await rm(dir,{recursive:true,force:true}); }
 }, 60000);

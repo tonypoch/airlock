@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { createServer, connect, type Server } from 'node:net';
 import { ociAdapter } from '../src/oci';
 import { interpretTrivy } from '../src/trivy';
-import { admit, IntegrityError } from '../src/admission';
+import { admit, admitWithTimeouts, IntegrityError } from '../src/admission';
 
 const host = process.env.PRESCAN_TEST_DOCKER_HOST;
 const sha = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
@@ -54,7 +54,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
       if (authRequired && req.headers.get('authorization') !== `Basic ${Buffer.from('fixture:secret').toString('base64')}`) return new Response(null,{status:401,headers:{'WWW-Authenticate':'Basic realm="fixture"'}});
       const p = new URL(req.url).pathname;
       if (p === '/v2/' || p === '/v2') return new Response(null,{headers:{'Docker-Distribution-Api-Version':'registry/2.0'}});
-      if (p.startsWith('/v2/fixture/image/manifests/')) { const key = p.split('/').pop(); const body = key === 'latest' ? tag : key === 'bad' || key === 'tamper' || key === 'containerd' || key === 'concurrent' || key === 'restart' ? index : key === 'empty' || key === sha(emptyManifest) ? emptyManifest : key === 'foreign' ? foreign : key === sha(index) ? index : key === sha(first.manifest) ? first.manifest : key === sha(second.manifest) ? second.manifest : undefined; if (!body) return new Response(null,{status:404}); const media = JSON.parse(body.toString()).mediaType; return new Response(req.method === 'HEAD' ? null : body,{headers:{'Content-Type':media,'Content-Length':String(body.length),'Docker-Content-Digest':sha(body)}}); }
+      if (p.startsWith('/v2/fixture/image/manifests/')) { const key = p.split('/').pop(); const body = key === 'latest' ? tag : key === 'bad' || key === 'tamper' || key === 'containerd' || key === 'concurrent' || key === 'restart' || key === 'cleanup' || key === 'cleanup-bad' || key === 'timeout' ? index : key === 'empty' || key === sha(emptyManifest) ? emptyManifest : key === 'foreign' ? foreign : key === sha(index) ? index : key === sha(first.manifest) ? first.manifest : key === sha(second.manifest) ? second.manifest : undefined; if (!body) return new Response(null,{status:404}); const media = JSON.parse(body.toString()).mediaType; return new Response(req.method === 'HEAD' ? null : body,{headers:{'Content-Type':media,'Content-Length':String(body.length),'Docker-Content-Digest':sha(body)}}); }
       if (p.startsWith('/v2/fixture/image/blobs/')) { const b=blobs.get(p.split('/').pop()!); return b ? new Response(req.method === 'HEAD' ? null : b,{headers:{'Content-Length':String(b.length),'Docker-Content-Digest':sha(b)}}) : new Response(null,{status:404}); }
       return new Response(null,{status:404});
     }});
@@ -115,6 +115,27 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     expect(result[0].Id).toBe(sha(first.config));
     expect((result[0].RepoDigests ?? []).some((d:string) => d.includes('/staged/image@'))).toBe(false);
     tag = index;
+    const timeoutSource = `${registry}/fixture/image:timeout`;
+    const timeoutAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner:async (_kind,_path,signal) => { const {promise,resolve} = Promise.withResolvers<void>(); signal.addEventListener('abort',resolve,{once:true}); if (signal.aborted) resolve(); await promise; throw new Error('timeout'); }});
+    const timeoutStage = await timeoutAdapter({kind:'oci',source:timeoutSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    let confirmed = false;
+    const timed = await admitWithTimeouts(async () => timeoutStage,{kind:'oci',source:timeoutSource,cwd:dir,platform:'linux/amd64'},{id:'timeout',confirm:async (_artifact,reasons) => { confirmed = true; expect(reasons).toContain('inspection-unavailable'); return false; }},async () => {},{phaseMs:1000,confirmMs:1000});
+    expect(confirmed).toBe(true); expect(timed.status).toBe('denied');
+    const cleanupDocker = join(dir,'cleanup-docker');
+    const cleanupTransport = join(dir,'cleanup-transport');
+    await writeFile(cleanupDocker, `#!/bin/sh\n[ "$1" = --host ] && { export DOCKER_HOST="$2"; shift 2; }\n[ "$1" = pull ] && printf '%s' "$2" > "${cleanupTransport}"\n[ "$1:$2" = image:rm ] && exit 1\nif [ "$1:$2" = image:inspect ] && [ -f "${dir}/bad-cleanup" ]; then /usr/bin/docker "$@" | "${process.execPath}" -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{const v=JSON.parse(s);v[0].RepoDigests=[];process.stdout.write(JSON.stringify(v))})'; exit $?; fi\nexec /usr/bin/docker "$@"\n`);
+    await chmod(cleanupDocker,0o700);
+    const cleanupAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,docker:cleanupDocker,certDir:dir,scanner:async () => []});
+    const cleanupSource = `${registry}/fixture/image:cleanup`;
+    const cleanupOutcome = await admit(cleanupAdapter,{kind:'oci',source:cleanupSource,cwd:dir,platform:'linux/amd64'},{id:'cleanup',confirm:async () => true},async () => {});
+    expect(cleanupOutcome.status).toBe('published'); expect(cleanupOutcome.reasons).toContain('disposal-error');
+    expect(JSON.parse(await exec(['/usr/bin/docker','image','inspect',cleanupSource],env))[0].Id).toBe(sha(first.config));
+    await exec(['/usr/bin/docker','image','rm',await readFile(cleanupTransport,'utf8')],env);
+    await writeFile(join(dir,'bad-cleanup'),'');
+    const cleanupBadSource = `${registry}/fixture/image:cleanup-bad`;
+    const cleanupBad = await admit(cleanupAdapter,{kind:'oci',source:cleanupBadSource,cwd:dir,platform:'linux/amd64'},{id:'cleanup-bad',confirm:async () => true},async () => {});
+    expect(cleanupBad.status).toBe('blocked'); expect(cleanupBad.reasons).toContain('integrity-mismatch'); expect(cleanupBad.reasons).toContain('disposal-error');
+    await exec(['/usr/bin/docker','image','rm',await readFile(cleanupTransport,'utf8')],env);
     const existing = await adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
     try { await expect(existing.publish(new AbortController().signal)).rejects.toThrow(); } finally { await existing.dispose(); }
     expect(JSON.parse(await exec(['/usr/bin/docker','image','inspect',source],env))[0].Id).toBe(sha(first.config));
@@ -132,7 +153,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await chmod(emptyDocker,0o700);
     const emptyAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,docker:emptyDocker,certDir:dir,scanner});
     const emptyStage = await emptyAdapter({kind:'oci',source:emptySource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
-    try { await emptyStage.publish(new AbortController().signal); } finally { await emptyStage.dispose(); }
+    try { expect(await emptyStage.inspect(new AbortController().signal)).toEqual([]); await emptyStage.publish(new AbortController().signal); } finally { await emptyStage.dispose(); }
     expect(JSON.parse(await exec(['/usr/bin/docker','image','inspect',emptySource],env))[0].Id).toBe(sha(emptyConfig));
     const concurrentSource = `${registry}/fixture/image:concurrent`;
     const firstStage = await adapter({kind:'oci',source:concurrentSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
@@ -172,7 +193,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await rm(relayPath,{force:true});
     relay = await listenRelay();
     const afterRestart = await adapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
-    const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex')}`);
+    const lock = join('/tmp',`prescan-oci-locks-${process.getuid?.()}`,createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex'));
     try {
       await mkdir(lock);
       try {

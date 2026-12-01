@@ -29,7 +29,7 @@ async function response(fetcher:typeof fetch, url:string, signal:AbortSignal, he
   if (result.redirected || (result.status >= 300 && result.status < 400)) throw new Error('Redirect rejected');
   return result;
 }
-async function consume(response:Response, limit:number, signal:AbortSignal, accept:(chunk:Uint8Array)=>Promise<void>):Promise<void> {
+async function consume(response:Response, limit:number, signal:AbortSignal, accept:(chunk:Uint8Array)=>Promise<void>, tooLarge:()=>Error = () => new Error('Download too large')):Promise<void> {
   if (!response.ok || !response.body) throw new Error('Download unavailable');
   const reader = response.body.getReader(); let total = 0;
   try {
@@ -37,7 +37,7 @@ async function consume(response:Response, limit:number, signal:AbortSignal, acce
       const {done, value} = await bounded(() => reader.read(), signal);
       if (done) break;
       total += value.byteLength;
-      if (total > limit) throw new Error('Download too large');
+      if (total > limit) throw tooLarge();
       await bounded(() => accept(value), signal);
     }
   } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
@@ -47,7 +47,7 @@ async function signatureBytes(fetcher:typeof fetch, url:string, signal:AbortSign
   const result = await response(fetcher,url,signal);
   if (result.status === 404 || result.status === 410 || (result.ok && !result.body)) throw new InvalidSignature();
   const chunks:Uint8Array[] = []; let size = 0;
-  await consume(result, MAX_METADATA, signal, async chunk => {size += chunk.byteLength; if (size > 64) throw new InvalidSignature(); chunks.push(chunk);});
+  await consume(result, 64, signal, async chunk => {size += chunk.byteLength; chunks.push(chunk);}, () => new InvalidSignature());
   if (size !== 64) throw new InvalidSignature();
   return Buffer.concat(chunks);
 }

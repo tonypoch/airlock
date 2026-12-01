@@ -16,6 +16,6 @@ export const audit:Audit = async entry => {
   try {
     await file.chmod(0o600);
     const outcome = {status:entry.outcome.status, reasons:entry.outcome.reasons.map(safeCode), ...(entry.outcome.artifact ? {artifact:entry.outcome.artifact} : {})};
-    await file.writeFile(`${JSON.stringify({callId:entry.callId, kind:entry.kind, outcome})}\n`);
+    await file.writeFile(`${JSON.stringify({timestamp:new Date().toISOString(), callId:entry.callId, kind:entry.kind, outcome})}\n`);
   } finally { await file.close(); }
 };

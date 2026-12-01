@@ -157,3 +157,62 @@ test('synchronous cancellation with rejecting fetch is observed without unhandle
   await expect(binaryAdapter(policy(),{fetch:fetcher})(request,controller.signal)).rejects.toThrow();
   await Promise.resolve(); expect(calls).toBe(1);
 }));
+
+test('bodyless successful required signature responses block', async () => fixture(async (_dir, request) => {
+  const {publicKey} = generateKeyPairSync('ed25519'); const p = policy();
+  p.binaries[source] = {publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),signatureUrl:'https://downloads.example.test/tool.sig'};
+  for (const status of [200,204]) {
+    const fetcher:typeof fetch = async input => String(input) === source ? new Response(bytes) : new Response(null,{status});
+    const result = await admit(binaryAdapter(p,{fetch:fetcher}),request,opts,audit);
+    expect(result.status).toBe('blocked');
+  }
+}));
+
+test('inspection timeout requires approval and can publish the unchanged bytes', async () => {
+  for (const kind of ['signature','reputation'] as const) await fixture(async (_dir, request) => {
+    const timeout = new AbortController(); const original = AbortSignal.timeout; let calls = 0;
+    AbortSignal.timeout = ms => ++calls === 2 ? timeout.signal : original(ms);
+    try {
+      const p = policy(); p.binaries[source] = {sha256:hash};
+      if (kind === 'signature') {
+        const {publicKey} = generateKeyPairSync('ed25519');
+        Object.assign(p.binaries[source],{publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),signatureUrl:'https://downloads.example.test/tool.sig'});
+      } else p.reputation.enabled = true;
+      const fetcher:typeof fetch = async input => { if (String(input) === source) return new Response(bytes); timeout.abort(); throw new Error('timeout'); };
+      let reasons:readonly string[] = [];
+      const result = await admit(binaryAdapter(p,{fetch:fetcher,vtApiKey:'key'}),request,{id:'x',confirm:async (_artifact,r) => { reasons = r; return true; }},audit);
+      expect(result.status).toBe('published');
+      expect(reasons).toContain(kind === 'signature' ? 'signature-unavailable' : 'reputation-unavailable');
+      expect(await Bun.file(request.destination).bytes()).toEqual(new Uint8Array(bytes));
+    } finally { AbortSignal.timeout = original; }
+  });
+});
+
+test('a FIFO destination parent is rejected without waiting for a writer', async () => fixture(async (dir, request) => {
+  const fifo = join(dir,'fifo');
+  expect(Bun.spawnSync(['mkfifo',fifo]).exitCode).toBe(0);
+  request.destination = join(fifo,'out');
+  await expect(binaryAdapter(policy(),{fetch:async () => new Response(bytes)})(request,new AbortController().signal)).rejects.toThrow();
+}));
+
+test('cancellation during streaming leaves no staged file', async () => fixture(async (dir, request) => {
+  const controller = new AbortController();
+  const fetcher:typeof fetch = async () => new Response(new ReadableStream({
+    pull(stream) { stream.enqueue(bytes); controller.abort(); stream.close(); },
+  }));
+  await expect(binaryAdapter(policy(),{fetch:fetcher})(request,controller.signal)).rejects.toThrow();
+  expect(await readdir(dir)).toEqual([]);
+}));
+
+test('hard signature failure stays blocked on subsequent inspection and publication', async () => fixture(async (_dir, request) => {
+  const {publicKey} = generateKeyPairSync('ed25519'); const p = policy();
+  p.binaries[source] = {publicKeyPem:publicKey.export({type:'spki',format:'pem'}).toString(),signatureUrl:'https://downloads.example.test/tool.sig'};
+  const fetcher:typeof fetch = async input => String(input) === source ? new Response(bytes) : new Response(null,{status:204});
+  const staged = await binaryAdapter(p,{fetch:fetcher})(request,new AbortController().signal);
+  try {
+    expect(await staged.inspect(new AbortController().signal)).toEqual([{severity:'block',code:'integrity-mismatch'}]);
+    expect(await staged.inspect(new AbortController().signal)).toEqual([{severity:'block',code:'integrity-mismatch'}]);
+    await expect(staged.publish(new AbortController().signal)).rejects.toThrow();
+    expect(await Bun.file(request.destination).exists()).toBe(false);
+  } finally { await staged.dispose(); }
+}));

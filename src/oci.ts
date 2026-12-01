@@ -117,11 +117,10 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
     const endpoint = host ?? (Array.isArray(context) && context.length === 1 ? context[0]?.Endpoints?.docker?.Host : undefined);
     if (typeof endpoint !== 'string' || !endpoint.startsWith('unix:///') || endpoint.includes('?') || endpoint.includes('#')) throw new Error('Remote daemon unsupported');
     const socket = endpoint.slice('unix://'.length);
-    const socketInfo = await stat(await realpath(socket));
-    if (!socketInfo.isSocket()) throw new Error('Invalid daemon socket');
+    const canonicalSocket = await realpath(socket);
+    if (!(await stat(canonicalSocket)).isSocket()) throw new Error('Invalid daemon socket');
     ensureDaemon = async () => {
-      const current = await stat(await realpath(socket));
-      if (!current.isSocket() || current.dev !== socketInfo.dev || current.ino !== socketInfo.ino) throw new Error('Docker daemon socket changed');
+      if (await realpath(socket) !== canonicalSocket || !(await stat(canonicalSocket)).isSocket()) throw new Error('Docker daemon socket changed');
     };
     const inspectImage = async (name:string, s:AbortSignal) => { await ensureDaemon!(); return await dockerImage(socket,name,s); };
     pinnedHost = endpoint;
@@ -229,7 +228,7 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
       return {artifact, inspect:async () => [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])], publish:async (s:AbortSignal) => {
         // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
         const destinationKey = ociDestinationKey(request.source);
-        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${socketInfo.dev}:${socketInfo.ino}:${destinationKey}`).digest('hex')}`);
+        const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${canonicalSocket}:${destinationKey}`).digest('hex')}`);
         await mkdir(lock,{mode:0o700});
         try {
           if (await inspectImage(artifact.destination,s)) throw new Error('Destination tag already exists');

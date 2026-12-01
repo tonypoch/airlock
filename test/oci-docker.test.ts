@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { createServer, connect, type Server } from 'node:net';
 import { ociAdapter } from '../src/oci';
 import { interpretTrivy } from '../src/trivy';
 import { admit, IntegrityError } from '../src/admission';
@@ -53,7 +54,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
       if (authRequired && req.headers.get('authorization') !== `Basic ${Buffer.from('fixture:secret').toString('base64')}`) return new Response(null,{status:401,headers:{'WWW-Authenticate':'Basic realm="fixture"'}});
       const p = new URL(req.url).pathname;
       if (p === '/v2/' || p === '/v2') return new Response(null,{headers:{'Docker-Distribution-Api-Version':'registry/2.0'}});
-      if (p.startsWith('/v2/fixture/image/manifests/')) { const key = p.split('/').pop(); const body = key === 'latest' ? tag : key === 'bad' || key === 'tamper' || key === 'containerd' || key === 'concurrent' ? index : key === 'empty' || key === sha(emptyManifest) ? emptyManifest : key === 'foreign' ? foreign : key === sha(index) ? index : key === sha(first.manifest) ? first.manifest : key === sha(second.manifest) ? second.manifest : undefined; if (!body) return new Response(null,{status:404}); const media = JSON.parse(body.toString()).mediaType; return new Response(req.method === 'HEAD' ? null : body,{headers:{'Content-Type':media,'Content-Length':String(body.length),'Docker-Content-Digest':sha(body)}}); }
+      if (p.startsWith('/v2/fixture/image/manifests/')) { const key = p.split('/').pop(); const body = key === 'latest' ? tag : key === 'bad' || key === 'tamper' || key === 'containerd' || key === 'concurrent' || key === 'restart' ? index : key === 'empty' || key === sha(emptyManifest) ? emptyManifest : key === 'foreign' ? foreign : key === sha(index) ? index : key === sha(first.manifest) ? first.manifest : key === sha(second.manifest) ? second.manifest : undefined; if (!body) return new Response(null,{status:404}); const media = JSON.parse(body.toString()).mediaType; return new Response(req.method === 'HEAD' ? null : body,{headers:{'Content-Type':media,'Content-Length':String(body.length),'Docker-Content-Digest':sha(body)}}); }
       if (p.startsWith('/v2/fixture/image/blobs/')) { const b=blobs.get(p.split('/').pop()!); return b ? new Response(req.method === 'HEAD' ? null : b,{headers:{'Content-Length':String(b.length),'Docker-Content-Digest':sha(b)}}) : new Response(null,{status:404}); }
       return new Response(null,{status:404});
     }});
@@ -145,6 +146,47 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
       expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
       expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
     } finally { await firstStage.dispose(); await secondStage.dispose(); }
+    // Replace a forwarding endpoint at the same path, as with a daemon restart.
+    const relayPath = join(dir,'relay.sock');
+    const listenRelay = async () => {
+      const relay = createServer(client => {
+        const upstream = connect(host!.slice('unix://'.length));
+        client.on('error',() => upstream.destroy()); upstream.on('error',() => client.destroy());
+        client.pipe(upstream).pipe(client);
+      });
+      const {promise,resolve,reject} = Promise.withResolvers<void>();
+      relay.once('error',reject).listen(relayPath,resolve);
+      await promise;
+      return relay;
+    };
+    const closeRelay = async (relay:Server) => {
+      const {promise,resolve,reject} = Promise.withResolvers<void>();
+      relay.close(error => error ? reject(error) : resolve());
+      await promise;
+    };
+    let relay = await listenRelay();
+    process.env.DOCKER_HOST = `unix://${relayPath}`;
+    const restartSource = `${registry}/fixture/image:restart`;
+    const beforeRestart = await adapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    await closeRelay(relay);
+    await rm(relayPath,{force:true});
+    relay = await listenRelay();
+    const afterRestart = await adapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
+    const lock = join(tmpdir(),`prescan-oci-lock-${createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex')}`);
+    try {
+      await mkdir(lock);
+      try {
+        await expect(beforeRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
+        await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('EEXIST');
+      } finally { await rm(lock,{recursive:true,force:true}); }
+      await beforeRestart.publish(new AbortController().signal);
+      await expect(afterRestart.publish(new AbortController().signal)).rejects.toThrow('Destination tag already exists');
+      expect(JSON.parse(await exec(['/usr/bin/docker','image','inspect',restartSource],env))[0].Id).toBe(sha(first.config));
+    } finally {
+      process.env.DOCKER_HOST = host!;
+      await beforeRestart.dispose(); await afterRestart.dispose();
+      await closeRelay(relay);
+    }
     process.env.DOCKER_HOST = `unix://${socketAlias}`;
     const staleStage = await adapter({kind:'oci',source:concurrentSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
     process.env.DOCKER_HOST = host!;

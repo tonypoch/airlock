@@ -67,13 +67,14 @@ test('blocks hidden extra files inside a gitlink and changed symlink targets', a
   try {
     await cmd(f.repo,'git','update-index','--add','--cacheinfo',`160000,${f.scanned},module`);
     await cmd(f.repo,'git','commit','-qm','gitlink'); await cmd(f.repo,'git','push',join(f.root,'remote.git'),'HEAD'); await cmd(join(f.root,'remote.git'),'git','update-server-info');
-    for (const change of ['gitlink','symlink','mode','type']) {
+    for (const change of ['gitlink','symlink','mode','type','root-mode']) {
       let staged = '';
       const adapter = gitAdapter(policy,{caFile:f.caFile,scan:async (_kind,path)=>{staged = join(path,'..','clone'); return [];}});
       const result = await admit(adapter,f.request,{id:change,confirm:async()=>{
         if (change === 'gitlink') await writeFile(join(staged,'module','unexpected'),'inert\n');
         else if (change === 'symlink') {await rm(join(staged,'external')); await symlink('/etc/hosts',join(staged,'external'));}
         else if (change === 'mode') await chmod(join(staged,'README'),0o755);
+        else if (change === 'root-mode') await chmod(staged,0o777);
         else {await rm(join(staged,'README')); await mkdir(join(staged,'README'));}
         return true;
       }},async()=>{});

@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
-import { admit, admitWithTimeouts, sanitizeSource, IntegrityError, type Adapter } from '../src/admission';
+import { admit, admitWithTimeouts, displayText, sanitizeSource, IntegrityError, type Adapter } from '../src/admission';
 import { loadPolicy } from '../src/config';
 import { run } from '../src/process';
+import { audit } from '../src/audit';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -137,4 +138,36 @@ test('expired confirmation cannot publish even when it later resolves', async ()
   const result = await admitWithTimeouts(adapter, request, {id:'call', confirm:() => deferred.promise}, async () => {}, {phaseMs:100, confirmMs:10});
   deferred.resolve(true);
   expect(result.status).toBe('denied'); expect(published).toBe(false);
+});
+
+test('confirmation keeps exact destination while audit receives one reversible display escape', async () => {
+  const destination = '/tmp/line\nname\\suffix\u202ehidden';
+  const id = 'id\n\u2066tail';
+  const home = await mkdtemp(join(tmpdir(), 'prescan-audit-')); const previous = process.env.XDG_STATE_HOME;
+  try {
+    process.env.XDG_STATE_HOME = home;
+    const adapter:Adapter = async () => ({artifact:{...artifact,id,destination}, inspect:async () => [{severity:'confirm',code:'unknown-hash'}], publish:async () => {}, dispose:async () => {}});
+    const result = await admit(adapter, {...request,destination}, {id:'call', confirm:async value => {expect(value.id).toBe(id); expect(value.destination).toBe(destination); return false;}}, audit);
+    expect(result.artifact?.destination).toBe(destination);
+    const record = JSON.parse(await Bun.file(join(home, 'omp-prescan', 'audit.jsonl')).text());
+    expect(record.outcome.artifact.destination).toBe(displayText(destination));
+    expect(record.outcome.artifact.id).toBe(displayText(id));
+    expect(JSON.parse(`"${record.outcome.artifact.destination}"`)).toBe(destination);
+    expect(JSON.parse(`"${record.outcome.artifact.id}"`)).toBe(id);
+    expect(record.outcome.artifact.destination).not.toContain('\n');
+    expect(record.outcome.artifact.destination).not.toContain('\u202e');
+  } finally { if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous; await rm(home, {recursive:true,force:true}); }
+});
+
+test('oversized identities and destinations are rejected without publishing', async () => {
+  for (const [id, destination] of [['x'.repeat(513), '/tmp/out'], ['a', 'x'.repeat(4097)]]) {
+    let published = false;
+    const adapter:Adapter = async () => ({artifact:{...artifact,id,destination}, inspect:async () => [], publish:async () => {published = true;}, dispose:async () => {}});
+    const result = await admit(adapter, request, {id:'call', confirm:async () => true}, async () => {});
+    expect(result.status).toBe('error'); expect(published).toBe(false);
+  }
+  let staged = false;
+  const adapter:Adapter = async () => {staged = true; throw new Error('must not stage');};
+  expect((await admit(adapter, {...request, destination:'x'.repeat(4097)}, {id:'call', confirm:async () => true}, async () => {})).status).toBe('error');
+  expect(staged).toBe(false);
 });

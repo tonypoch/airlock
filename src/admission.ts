@@ -43,9 +43,10 @@ export async function admitWithTimeouts(adapter:Adapter, request:Download, call:
     try {
       const inspection = await phase(signal => staged!.inspect(signal));
       if (cancelled()) throw new Error('cancelled');
-      if (inspection.expired) throw new Error('inspection timeout');
-      signals = inspection.value;
-      if (!Array.isArray(signals) || signals.some(s => !s || !['block','confirm'].includes(s.severity) || typeof s.code !== 'string')) throw new Error('invalid');
+      const results:unknown = inspection.value;
+      if (!Array.isArray(results)) throw new Error('invalid');
+      signals = results.filter((s):s is Signal => !!s && typeof s === 'object' && (s.severity === 'block' || s.severity === 'confirm') && typeof s.code === 'string');
+      if (inspection.expired || signals.length !== results.length) signals.push({severity:'confirm',code:'inspection-unavailable'});
     } catch { if (cancelled()) throw new Error('cancelled'); signals = [{severity:'confirm',code:'inspection-unavailable'}]; }
     const reasons = [...new Set(signals.map(s => safeCode(s.code)))];
     if (signals.some(s => s.severity === 'block')) outcome = {status:'blocked', reasons, artifact};

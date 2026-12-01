@@ -49,6 +49,33 @@ test('inspection deadline leaves a fresh confirmation window', async () => {
   expect(result.status).toBe('published'); expect(published).toBe(true);
 });
 
+test('hard inspection blocks survive deadline and malformed companion signals', async () => {
+  for (const [expired, malformed] of [[false, true], [true, false], [true, true]]) {
+    let confirmed = false, published = false;
+    const adapter:Adapter = async () => ({
+      artifact,
+      inspect:async signal => {
+        if (expired) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), {once:true}));
+        return [{severity:'block',code:'integrity-mismatch'}, ...(malformed ? [null as never] : [])];
+      },
+      publish:async () => {published = true;},
+      dispose:async () => {},
+    });
+    const result = await admitWithTimeouts(adapter, request, {id:'call', confirm:async () => {confirmed = true; return true;}}, async () => {}, {phaseMs:10, confirmMs:100});
+    expect(result.status).toBe('blocked');
+    expect(result.reasons).toContain('integrity-mismatch');
+    expect(result.reasons).toContain('inspection-unavailable');
+    expect(confirmed).toBe(false); expect(published).toBe(false);
+  }
+});
+
+test('caller cancellation still prevents publication when inspection returns a block', async () => {
+  const controller = new AbortController(); let published = false, confirmed = false;
+  const adapter:Adapter = async () => ({artifact, inspect:async () => {controller.abort(); return [{severity:'block',code:'integrity-mismatch'}];}, publish:async () => {published = true;}, dispose:async () => {}});
+  const result = await admit(adapter, request, {id:'call', signal:controller.signal, confirm:async () => {confirmed = true; return true;}}, async () => {});
+  expect(result.status).toBe('error'); expect(published).toBe(false); expect(confirmed).toBe(false);
+});
+
 test('waits for interrupted inspection before disposal', async () => {
   const controller = new AbortController(); let active = false, disposedWhileActive = false;
   const adapter:Adapter = async () => ({artifact, inspect:async signal => {active = true; controller.abort(); await Bun.sleep(10); expect(signal.aborted).toBe(true); active = false; throw new Error('cancel');}, publish:async () => {}, dispose:async () => {disposedWhileActive = active;}});

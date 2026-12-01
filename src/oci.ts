@@ -1,0 +1,161 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { oci, platform as validPlatform } from './classify';
+import { IntegrityError, type Adapter, type Signal } from './admission';
+import type { Policy } from './config';
+import { run } from './process';
+import { trivy } from './trivy';
+import { startStagedRegistry } from './oci-registry';
+
+type Options = {skopeo?:string; docker?:string; scanner?:typeof trivy; certDir?:string};
+type Descriptor = {digest:string; size:number; mediaType?:string; platform?:{os:string; architecture:string; variant?:string}};
+const digest = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
+const isDigest = (v:unknown):v is string => typeof v === 'string' && /^sha256:[a-f0-9]{64}$/.test(v);
+const manifests = ['application/vnd.oci.image.manifest.v1+json','application/vnd.docker.distribution.manifest.v2+json'];
+const indexes = ['application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.list.v2+json'];
+function descriptor(v:any):v is Descriptor { return v && isDigest(v.digest) && Number.isSafeInteger(v.size) && v.size >= 0; }
+function parse(data:Buffer):any { try { const v = JSON.parse(data.toString('utf8')); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; return v; } catch { throw new IntegrityError('Invalid JSON'); } }
+function normalize(source:string) {
+  if (!oci(source)) throw new Error('Invalid image reference');
+  const [name, pinned] = source.split('@');
+  const slash = name.lastIndexOf('/');
+  const colon = name.lastIndexOf(':');
+  if (pinned && colon <= slash) throw new Error('Digest-only reference unsupported');
+  const tagged = colon > slash ? name : `${name}:latest`;
+  const repo = tagged.slice(0, tagged.lastIndexOf(':'));
+  const parts = repo.split('/');
+  const registry = parts.length > 1 && (parts[0] === 'localhost' || /[.:]/.test(parts[0]) || parts[0].startsWith('[')) ? parts.shift()! : 'docker.io';
+  if (registry === 'docker.io' && parts.length === 1) parts.unshift('library');
+  return {registry, repo:`${registry}/${parts.join('/')}`, source:tagged + (pinned ? `@${pinned}` : ''), pinned};
+}
+function verify(data:Buffer, desc:Descriptor) { if (data.length !== desc.size || digest(data) !== desc.digest) throw new IntegrityError('Descriptor mismatch'); }
+async function verifyStage(dir:string, selected:Descriptor) {
+  try {
+    const manifest = await readFile(join(dir,'manifest.json')); verify(manifest, selected);
+    const m = parse(manifest);
+    if (m.schemaVersion !== 2 || !manifests.includes(m.mediaType) || (selected.mediaType && selected.mediaType !== m.mediaType) || !descriptor(m.config) || !Array.isArray(m.layers) || !m.layers.every(descriptor)) throw new IntegrityError('Invalid image manifest');
+    const config = await readFile(join(dir,m.config.digest.slice(7))); verify(config,m.config);
+    for (const layer of m.layers) verify(await readFile(join(dir,layer.digest.slice(7))),layer);
+    return {manifest:m, config:parse(config), configBytes:config};
+  } catch (error) {
+    if (error instanceof IntegrityError) throw error;
+    throw new IntegrityError('Staged content unavailable');
+  }
+}
+// Docker archives use uncompressed layer tar streams. Never extract archive paths.
+function archiveFiles(data:Buffer):Map<string,Buffer> {
+  const files = new Map<string,Buffer>(); let offset = 0;
+  while (offset + 512 <= data.length) {
+    const h = data.subarray(offset,offset+512); if (h.every(v => v === 0)) return files;
+    const text = (b:Buffer) => b.toString('utf8').replace(/\0.*$/s,'');
+    const name = text(h.subarray(0,100)), prefix = text(h.subarray(345,500));
+    const sizeText = text(h.subarray(124,136)).trim();
+    if (!/^[0-7]+$/.test(sizeText)) throw new Error('Unsupported archive');
+    const size = parseInt(sizeText,8), end = offset + 512 + size;
+    if (!Number.isSafeInteger(size) || end > data.length) throw new Error('Invalid archive');
+    const full = prefix ? `${prefix}/${name}` : name;
+    if (h[156] === 0 || h[156] === 48) { if (!full || files.has(full)) throw new Error('Invalid archive'); files.set(full,data.subarray(offset+512,end)); }
+    offset += 512 + Math.ceil(size/512)*512;
+  }
+  throw new Error('Incomplete archive');
+}
+function verifyArchive(data:Buffer, configBytes:Buffer, config:any) {
+  const files = archiveFiles(data), manifestFile = files.get('manifest.json');
+  if (!manifestFile) throw new Error('Missing archive manifest');
+  let entries:any; try { entries = JSON.parse(manifestFile.toString()); } catch { throw new Error('Invalid archive manifest'); }
+  if (!Array.isArray(entries) || entries.length !== 1 || typeof entries[0]?.Config !== 'string' || !Array.isArray(entries[0].Layers) || !entries[0].Layers.every((x:unknown) => typeof x === 'string')) throw new Error('Invalid archive manifest');
+  const archiveConfig = files.get(entries[0].Config);
+  if (!archiveConfig || digest(archiveConfig) !== digest(configBytes)) throw new IntegrityError('Archive config mismatch');
+  const ids = config.rootfs?.diff_ids;
+  if (!Array.isArray(ids) || !ids.every(isDigest) || ids.length !== entries[0].Layers.length) throw new IntegrityError('Invalid rootfs');
+  for (let i=0;i<ids.length;i++) { const layer = files.get(entries[0].Layers[i]); if (!layer) throw new Error('Missing archive layer'); if (digest(layer) !== ids[i]) throw new IntegrityError('Archive layer mismatch'); }
+}
+export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
+  return async (request, signal) => {
+    if (request.kind !== 'oci' || (request.platform && !validPlatform(request.platform))) throw new Error('Invalid OCI request');
+    const ref = normalize(request.source);
+    const host = process.env.DOCKER_HOST;
+    if ((host && !host.startsWith('unix:///')) || (host && process.env.DOCKER_CONTEXT)) throw new Error('Remote or ambiguous daemon unsupported');
+    const dockerEnv:Record<string,string> = {HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C'};
+    for (const key of ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG','DOCKER_API_VERSION','XDG_RUNTIME_DIR']) if (process.env[key]) dockerEnv[key] = process.env[key]!;
+    const command = async (argv:[string,...string[]], env:Record<string,string>, s:AbortSignal) => { const r = await run(argv,{cwd:homedir(),env,signal:s,timeoutMs:60_000,maxBytes:16*1024*1024}); if (r.code !== 0) throw new Error('Command failed'); return r.stdout; };
+    const docker = options.docker ?? '/usr/bin/docker';
+    if (!docker.startsWith('/')) throw new Error('Invalid docker path');
+    const context = JSON.parse(await command([docker,'context','inspect'],dockerEnv,signal));
+    if (!host && (!Array.isArray(context) || !context[0]?.Endpoints?.docker?.Host?.startsWith('unix:///'))) throw new Error('Remote daemon unsupported');
+    const info = JSON.parse(await command([docker,'info','--format','{{json .}}'],dockerEnv,signal));
+    const target = request.platform ?? `${String(info.OSType).toLowerCase()}/${String(info.Architecture).replace(/^x86_64$/,'amd64').replace(/^aarch64$/,'arm64')}`;
+    if (!validPlatform(target)) throw new Error('Invalid daemon platform');
+    const dir = await mkdtemp(join(tmpdir(),'prescan-oci-'));
+    const stage = join(dir,'stage'); const archive = join(dir,'scan.tar');
+    let owned = true;
+    const dispose = async () => { if (owned) { owned = false; await rm(dir,{recursive:true,force:true}); } };
+    try {
+      const registries = join(dir,'registries.conf'); await writeFile(registries,'unqualified-search-registries = []\n');
+      const configHome = join(dir,'config');
+      const dropins = join(configHome,'containers','registries.conf.d');
+      await mkdir(dropins,{recursive:true});
+      let systemDropins:string[] = [];
+      try { systemDropins = await readdir('/etc/containers/registries.conf.d'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+      for (const name of systemDropins) if (name.endsWith('.conf')) await writeFile(join(dropins,name),'');
+      const signaturePolicy = join(dir,'policy.json'), signatureDir = join(dir,'signatures'), certDir = options.certDir ?? join(dir,'certs');
+      await writeFile(signaturePolicy, JSON.stringify({default:[{type:'insecureAcceptAnything'}]}));
+      await mkdir(signatureDir);
+      if (!options.certDir) await mkdir(certDir);
+      const isolation = ['--registries-conf',registries,'--policy',signaturePolicy,'--registries.d',signatureDir];
+      const skopeoEnv:Record<string,string> = {HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C', XDG_CONFIG_HOME:configHome, XDG_RUNTIME_DIR:process.env.XDG_RUNTIME_DIR || dir};
+      const skopeo = options.skopeo ?? '/usr/bin/skopeo';
+      if (!skopeo.startsWith('/')) throw new Error('Invalid skopeo path');
+      const tls = ['--tls-verify=true', '--cert-dir',certDir];
+      const raw = Buffer.from(await command([skopeo,...isolation,'inspect','--raw',...tls,`docker://${ref.source}`],skopeoEnv,signal));
+      const topDigest = digest(raw); if (ref.pinned && ref.pinned !== topDigest) throw new IntegrityError('Pinned digest mismatch');
+      const top = parse(raw); let selected:Descriptor;
+      if (indexes.includes(top.mediaType)) {
+        if (top.schemaVersion !== 2 || !Array.isArray(top.manifests)) throw new IntegrityError('Invalid index');
+        const [os,arch,variant] = target.split('/');
+        const matches = top.manifests.filter((d:any) => descriptor(d) && manifests.includes(d.mediaType ?? '') && d.platform?.os === os && d.platform?.architecture === arch && (variant === undefined || d.platform?.variant === variant));
+        if (matches.length !== 1) throw new Error('Platform unavailable or ambiguous');
+        selected = matches[0];
+      } else {
+        if (!manifests.includes(top.mediaType)) throw new Error('Unsupported manifest');
+        selected = {digest:topDigest,size:raw.length,mediaType:top.mediaType};
+      }
+      await command([skopeo,...isolation,'copy','--preserve-digests','--src-tls-verify=true','--src-cert-dir',certDir,`docker://${ref.repo}@${selected.digest}`,`dir:${stage}`],skopeoEnv,signal);
+      const checked = await verifyStage(stage,selected);
+      const [os,arch,variant] = target.split('/');
+      if (checked.config.os !== os || checked.config.architecture !== arch || (variant !== undefined && checked.config.variant !== variant)) throw new IntegrityError('Platform mismatch');
+      let scanSignals:Signal[];
+      try {
+        await command([skopeo,...isolation,'copy',`dir:${stage}`,`docker-archive:${archive}:staged:scan`],skopeoEnv,signal);
+        verifyArchive(await readFile(archive),checked.configBytes,checked.config);
+        scanSignals = await (options.scanner ?? trivy)('image',archive,signal);
+      } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
+      const artifact = {kind:'oci' as const,id:selected.digest,source:request.source,destination:ref.source.split('@')[0]};
+      return {artifact, inspect:async () => [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])], publish:async (s:AbortSignal) => {
+        await verifyStage(stage,selected);
+        const registry = await startStagedRegistry(stage,{digest:selected.digest,mediaType:checked.manifest.mediaType},s);
+        const transport = `${registry.address}/staged/image@${selected.digest}`;
+        let attempted = false, pulled = false;
+        try {
+          let previous:any;
+          try { previous = JSON.parse(await command([docker,'image','inspect',checked.manifest.config.digest],dockerEnv,s)); } catch {}
+          if (Array.isArray(previous) && previous.length && !(previous[0].RepoTags?.length || previous[0].RepoDigests?.length)) throw new Error('Existing untagged image cannot be preserved safely');
+          try { await command([docker,'image','inspect',transport],dockerEnv,s); throw new IntegrityError('Transport reference already exists'); } catch (e) { if (e instanceof IntegrityError) throw e; }
+          attempted = true;
+          await command([docker,'pull',transport],dockerEnv,s);
+          pulled = true;
+          const image = JSON.parse(await command([docker,'image','inspect',transport],dockerEnv,s));
+          if (!Array.isArray(image) || image.length !== 1 || image[0].Id !== checked.manifest.config.digest || !Array.isArray(image[0].RepoDigests) || !image[0].RepoDigests.includes(transport)) throw new IntegrityError('Docker image mismatch');
+          await command([docker,'tag',transport,artifact.destination],dockerEnv,s);
+        } finally { registry.close(); if (attempted) { try { await command([docker,'image','rm',transport],dockerEnv,new AbortController().signal); } catch (error) { if (pulled) throw error; } } }
+      }, dispose};
+    } catch (error) {
+      if (error instanceof IntegrityError && !signal.aborted) {
+        return {artifact:{kind:'oci' as const,id:ref.pinned ?? request.source,source:request.source,destination:ref.source.split('@')[0]}, inspect:async () => [{severity:'block' as const,code:'integrity-mismatch'}], publish:async () => { throw error; }, dispose};
+      }
+      await dispose(); throw error;
+    }
+  };
+}

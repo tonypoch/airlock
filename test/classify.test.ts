@@ -24,19 +24,19 @@ test('ignores unrelated commands, comments and quoted arguments', () => {
 });
 
 test('rejects global-option download calls without matching option values or unrelated commands', () => {
-  for (const command of ['git -C /tmp clone https://example.test/a', 'git --git-dir=/tmp clone https://example.test/a', 'git -c x=y clone https://example.test/a', 'docker --context local pull alpine', 'docker -H tcp://example.test pull alpine']) expect(classify({command}, work).tag).toBe('reject');
-  for (const command of ['git -c clone status', 'docker --context pull ps', 'echo \"git -C /tmp clone\"']) expect(classify({command}, work).tag).toBe('native');
+  for (const command of ['git -C /tmp clone https://example.test/a', 'git --git-dir=/tmp clone https://example.test/a', 'git -c x=y clone https://example.test/a', 'git --no-advice clone https://example.test/a', 'docker --context local pull alpine', 'docker -H tcp://example.test pull alpine', 'docker --debug=false pull alpine', 'docker --tlsverify=true pull alpine']) expect(classify({command}, work).tag).toBe('reject');
+  for (const command of ['git -c clone status', 'git -C clone status', 'docker --context pull ps', 'docker --host pull ps', 'echo \"git -C /tmp clone\"']) expect(classify({command}, work).tag).toBe('native');
 });
 
 test('accepts only explicit HTTPS bytes and valid Docker references', () => {
-  for (const source of ['https:example.test/a', 'https:/example.test/a', ' https://example.test/a', 'https:\\\\example.test/a', 'https://example.test/line\\nbreak']) expect(classify({command:`git clone '${source}'`}, work).tag).toBe('reject');
-  for (const source of ['team/my--image:latest', 'registry.example:5000/team/image:tag', `team/image:tag@sha256:${'a'.repeat(64)}`]) expect(classify({command:`docker pull ${source}`}, work).tag).toBe('download');
-  for (const source of ['team/repo:5000/image', 'team/image@sha256:abc', `alpine@sha256:${'a'.repeat(64)}`, 'team/Image', 'team/image:tag:extra']) expect(classify({command:`docker pull ${source}`}, work).tag).toBe('reject');
+  for (const source of ['https:example.test/a', 'https:/example.test/a', ' https://example.test/a', 'https:\\\\example.test/a', 'https://example.test/line\\nbreak', 'https://example.test/a%2', 'https://example.test/a?x=%gg', 'https://example.test/a#%']) expect(classify({command:`git clone '${source}'`}, work).tag).toBe('reject');
+  for (const source of ['team/my--image:latest', 'registry.example:5000/team/image:tag', 'xn--host.example/team/image:latest', 'my--host.example/team/image:latest', `team/image:tag@sha256:${'a'.repeat(64)}`, `${'a'.repeat(250)}:${'b'.repeat(100)}`]) expect(classify({command:`docker pull ${source}`}, work).tag).toBe('download');
+  for (const source of ['team/repo:5000/image', 'team/image@sha256:abc', `alpine@sha256:${'a'.repeat(64)}`, 'team/Image', 'team/image:tag:extra', `${'a'.repeat(256)}:tag`]) expect(classify({command:`docker pull ${source}`}, work).tag).toBe('reject');
 });
 
 test('leaves proven metadata-only operations native without permitting data sinks', () => {
-  for (const command of ['curl --head https://example.test/a', 'curl -I https://example.test/a', 'wget --spider https://example.test/a']) expect(classify({command}, work).tag).toBe('native');
-  for (const command of ['curl --head -o file https://example.test/a', 'wget --spider -O file https://example.test/a', 'curl --head https://example.test/a > file']) expect(classify({command}, work).tag).toBe('reject');
+  for (const command of ['curl -q --head https://example.test/a', 'curl --disable -I http://example.test/a', 'wget --no-config --spider https://example.test/a', 'wget --no-config --spider http://example.test/a']) expect(classify({command}, work).tag).toBe('native');
+  for (const command of ['curl --head https://example.test/a', 'wget --spider https://example.test/a', 'curl --head -q https://example.test/a', 'curl -q --head -o file https://example.test/a', 'wget --no-config --spider -O file https://example.test/a', 'curl -q --head https://example.test/a > file', 'curl -q --head https://example.test/a https://example.test/b', 'curl -q --head https://example.test/%zz']) expect(classify({command}, work).tag).toBe('reject');
 });
 
 test('rejects nonexistent or non-directory working directories only for recognized downloads', () => {

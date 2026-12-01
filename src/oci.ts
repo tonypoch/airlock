@@ -11,7 +11,7 @@ import { run } from './process';
 import { trivy } from './trivy';
 import { startStagedRegistry } from './oci-registry';
 
-type Options = {skopeo?:string; docker?:string; scanner?:typeof trivy; certDir?:string};
+type Options = {skopeo?:string; docker?:string; scanner?:typeof trivy; certDir?:string; accountHome?:string};
 type Descriptor = {digest:string; size:number; mediaType?:string; platform?:{os:string; architecture:string; variant?:string}};
 const digest = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
 const isDigest = (v:unknown):v is string => typeof v === 'string' && /^sha256:[a-f0-9]{64}$/.test(v);
@@ -252,9 +252,24 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
         const destinationKey = ociDestinationKey(request.source);
         if (!process.getuid) throw new Error('Invalid lock directory');
-        let root = home;
+        const uid = process.getuid();
+        let account = options.accountHome;
+        if (account === undefined) {
+          const result = await run(['/usr/bin/getent','passwd',String(uid)],{cwd:'/',env:{PATH:'/usr/bin:/bin',LANG:'C'},signal:s,timeoutMs:60_000,maxBytes:65536});
+          const fields = result.stdout.trim().split(':');
+          if (result.code !== 0 || fields.length !== 7 || fields[2] !== String(uid)) throw new Error('Invalid account');
+          account = fields[5];
+        }
+        if (!account || !isAbsolute(account) || account.split('/').some(part => part === '.' || part === '..')) throw new Error('Invalid lock directory');
+        let root = '/';
+        for (const component of account.split('/').filter(Boolean)) {
+          root = join(root,component);
+          const entry = await lstat(root);
+          const stickyRoot = entry.uid === 0 && (entry.mode & 0o1000) !== 0;
+          if (!entry.isDirectory() || entry.isSymbolicLink() || (entry.uid !== 0 && entry.uid !== uid) || ((entry.mode & 0o022) && !stickyRoot)) throw new Error('Invalid lock directory');
+        }
         const homeEntry = await lstat(root);
-        if (!homeEntry.isDirectory() || homeEntry.isSymbolicLink() || homeEntry.uid !== process.getuid() || (homeEntry.mode & 0o022)) throw new Error('Invalid lock directory');
+        if (homeEntry.uid !== uid || (homeEntry.mode & 0o022)) throw new Error('Invalid lock directory');
         for (const component of ['.local','state','omp-prescan','oci-locks']) {
           root = join(root,component);
           try { await mkdir(root,{mode:0o700}); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }

@@ -61,7 +61,7 @@ async function digest(path:string, signal:AbortSignal):Promise<string> {
 }
 const sig = (severity:Signal['severity'], code:string):Signal => ({severity,code});
 
-export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApiKey?:string}):Adapter {
+export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApiKey?:string | (()=>Promise<string | undefined>)}):Adapter {
   return async (request, outerSignal) => {
     if (request.kind !== 'binary') throw new Error('Invalid binary request');
     const url = httpsUrl(request.source);
@@ -74,7 +74,7 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
     let file:FileHandle | undefined;
     try {
       if (signal.aborted) throw new Error('Cancelled');
-      directory = await mkdtemp(join(`/proc/self/fd/${parent.fd}`, '.prescan-'));
+      directory = await mkdtemp(join(`/proc/self/fd/${parent.fd}`, '.airlock-'));
       if (signal.aborted) throw new Error('Cancelled');
       file = await open(join(directory, 'artifact'), 'wx+', 0o600);
       if (signal.aborted) throw new Error('Cancelled');
@@ -122,10 +122,11 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
             }
           }
           if (policy.reputation.enabled && !entry?.private && !policy.reputation.privateOrigins.includes(url.origin)) {
-            if (!services.vtApiKey) signals.push(sig('confirm','reputation-unavailable'));
-            else {
-              try {
-                const result = await response(services.fetch, `https://www.virustotal.com/api/v3/files/${sha256}`, signal, {'x-apikey':services.vtApiKey});
+            try {
+              const vtApiKey = typeof services.vtApiKey === 'function' ? await bounded(services.vtApiKey, signal) : services.vtApiKey;
+              if (!vtApiKey) signals.push(sig('confirm','reputation-unavailable'));
+              else {
+                const result = await response(services.fetch, `https://www.virustotal.com/api/v3/files/${sha256}`, signal, {'x-apikey':vtApiKey});
                 if (result.status === 404) signals.push(sig('confirm','unknown-hash'));
                 else {
                   const chunks:Uint8Array[] = []; await consume(result,MAX_METADATA,signal,async chunk => {chunks.push(chunk);});
@@ -135,8 +136,8 @@ export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApi
                   else if (stats.suspicious > 0) signals.push(sig('confirm','suspicious'));
                   else if (!stats.harmless) signals.push(sig('confirm','unknown-hash'));
                 }
-              } catch { signals.push(sig('confirm','reputation-unavailable')); }
-            }
+              }
+            } catch { signals.push(sig('confirm','reputation-unavailable')); }
           }
           if (signals.some(item => item.severity === 'block')) blocked = true;
           inspected = true;

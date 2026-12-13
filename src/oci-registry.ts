@@ -18,7 +18,7 @@ export async function startStagedRegistry(stageDir:string, ref:{digest:string; m
   try { parsed = JSON.parse(manifest.toString()); } catch { throw new IntegrityError('Invalid manifest'); }
   if (parsed.schemaVersion !== 2 || !['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'].includes(ref.mediaType) || parsed.mediaType !== ref.mediaType || !parsed.config || !Array.isArray(parsed.layers)) throw new IntegrityError('Invalid manifest');
   const blobs = new Map<string, number>();
-  const snapshot = await mkdtemp(join(tmpdir(),'prescan-registry-'));
+  const snapshot = await mkdtemp(join(tmpdir(),'airlock-registry-'));
   try {
     for (const descriptor of [parsed.config, ...parsed.layers]) {
       if (!validDigest(descriptor?.digest) || !Number.isSafeInteger(descriptor.size) || descriptor.size < 0 || descriptor.urls !== undefined) throw new IntegrityError('Invalid descriptor');

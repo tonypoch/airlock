@@ -19,7 +19,7 @@ export function interpretTrivy(json:string):Signal[] {
 export async function trivy(kind:'fs'|'image', path:string, signal:AbortSignal):Promise<Signal[]> {
   try {
     const args = kind === 'fs' ? ['fs', '--scanners', 'vuln,secret', '--', path] : ['image', '--input', path, '--scanners', 'vuln,secret'];
-    const result = await run(['/usr/bin/trivy', '--config=', '--cache-dir', `${homedir()}/.cache/omp-prescan/trivy`, ...args.slice(0,1), '--ignorefile=', '--secret-config=', '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--format', 'json', ...args.slice(1)], {cwd:homedir(), env:{HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C'}, signal, timeoutMs:60_000, maxBytes:16*1024*1024});
+    const result = await run(['/usr/bin/trivy', '--config=', '--cache-dir', `${homedir()}/.cache/airlock/trivy`, ...args.slice(0,1), '--ignorefile=', '--secret-config=', '--offline-scan', '--skip-db-update', '--skip-java-db-update', '--format', 'json', ...args.slice(1)], {cwd:homedir(), env:{HOME:homedir(), PATH:'/usr/bin:/bin', LANG:'C'}, signal, timeoutMs:60_000, maxBytes:16*1024*1024});
     return result.code === 0 ? interpretTrivy(result.stdout) : unavailable();
   } catch { return unavailable(); }
 }

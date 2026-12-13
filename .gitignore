@@ -1,2 +1,34 @@
-/.worktrees/
+# Dependencies
 /node_modules/
+
+# Local git worktrees and agent planning/working files
+/.worktrees/
+/.superpowers/
+/docs/superpowers/
+
+# Build, typecheck, and coverage outputs
+/dist/
+/build/
+/coverage/
+*.tsbuildinfo
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+bun-debug.log*
+.tmp/
+tmp/
+
+# Local environment and secret files
+.env
+.env.*
+!.env.example
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

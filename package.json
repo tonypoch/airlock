@@ -1,4 +1,44 @@
 {
+  "name": "airlock",
+  "version": "0.1.0",
+  "description": "Artifact admission control and quarantine plugin for OMP and Pi: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tonypoch/airlock.git"
+  },
+  "homepage": "https://github.com/tonypoch/airlock#readme",
+  "bugs": {
+    "url": "https://github.com/tonypoch/airlock/issues"
+  },
+  "type": "module",
+  "main": "./src/extension.ts",
+  "keywords": [
+    "omp-plugin",
+    "pi-package",
+    "pi-extension",
+    "airlock",
+    "security",
+    "quarantine",
+    "supply-chain",
+    "trivy"
+  ],
+  "files": [
+    "README.md",
+    "src"
+  ],
+  "omp": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test"
+  },
   "dependencies": {
     "tree-sitter": "^0.25.1",
     "tree-sitter-bash": "^0.25.1"

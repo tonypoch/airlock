@@ -38,8 +38,8 @@ test('integrity failure blocks and raw errors never escape', async () => {
 });
 
 test('policy defaults and rejects malformed policy', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'prescan-config-')); const previous = process.env.XDG_CONFIG_HOME;
-  try { process.env.XDG_CONFIG_HOME = dir; expect((await loadPolicy()).reputation.enabled).toBe(false); await Bun.write(join(dir, 'omp-prescan', 'policy.json'), '{"trustedGitOrigins":["http://example.test"]}'); await expect(loadPolicy()).rejects.toThrow(); }
+  const dir = await mkdtemp(join(tmpdir(), 'airlock-config-')); const previous = process.env.XDG_CONFIG_HOME;
+  try { process.env.XDG_CONFIG_HOME = dir; expect((await loadPolicy()).reputation.enabled).toBe(false); await Bun.write(join(dir, 'airlock', 'policy.json'), '{"trustedGitOrigins":["http://example.test"]}'); await expect(loadPolicy()).rejects.toThrow(); }
   finally { if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous; await rm(dir, {recursive:true,force:true}); }
 });
 
@@ -99,10 +99,10 @@ test('confirmation that synchronously cancels and rejects is observed', async ()
 });
 
 test('explicit null policy fields are rejected', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'prescan-null-')); const previous = process.env.XDG_CONFIG_HOME;
+  const dir = await mkdtemp(join(tmpdir(), 'airlock-null-')); const previous = process.env.XDG_CONFIG_HOME;
   try { process.env.XDG_CONFIG_HOME = dir;
     for (const policy of [{trustedGitOrigins:null}, {trustedRegistries:null}, {binaries:null}, {reputation:null}, {reputation:{enabled:null}}, {reputation:{privateOrigins:null}}]) {
-      await Bun.write(join(dir, 'omp-prescan', 'policy.json'), JSON.stringify(policy)); await expect(loadPolicy()).rejects.toThrow();
+      await Bun.write(join(dir, 'airlock', 'policy.json'), JSON.stringify(policy)); await expect(loadPolicy()).rejects.toThrow();
     }
   } finally { if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous; await rm(dir, {recursive:true,force:true}); }
 });
@@ -114,21 +114,21 @@ test('strips all URL userinfo, query and fragment', () => {
 });
 
 test('relative configuration override cannot replace home policy', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'prescan-home-'));
+  const home = await mkdtemp(join(tmpdir(), 'airlock-home-'));
   try {
-    await Bun.write(join(home, '.config', 'omp-prescan', 'policy.json'), JSON.stringify({trustedGitOrigins:['https://example.test']}));
-    const result = await run([process.execPath, '-e', "import {loadPolicy} from './src/config.ts'; console.log(JSON.stringify(await loadPolicy()))"], {cwd:process.cwd(), env:{HOME:home, XDG_CONFIG_HOME:'relative-prescan', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
+    await Bun.write(join(home, '.config', 'airlock', 'policy.json'), JSON.stringify({trustedGitOrigins:['https://example.test']}));
+    const result = await run([process.execPath, '-e', "import {loadPolicy} from './src/config.ts'; console.log(JSON.stringify(await loadPolicy()))"], {cwd:process.cwd(), env:{HOME:home, XDG_CONFIG_HOME:'relative-airlock', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
     expect(JSON.parse(result.stdout).trustedGitOrigins).toEqual(['https://example.test']);
   } finally { await rm(home, {recursive:true,force:true}); }
 });
 
 test('relative state override writes audit under home', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'prescan-state-'));
+  const home = await mkdtemp(join(tmpdir(), 'airlock-state-'));
   try {
     const script = "import {audit} from './src/audit.ts'; await audit({callId:'1',kind:'binary',outcome:{status:'denied',reasons:['unknown-hash']}})";
-    const result = await run([process.execPath, '-e', script], {cwd:process.cwd(), env:{HOME:home, XDG_STATE_HOME:'relative-prescan', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
+    const result = await run([process.execPath, '-e', script], {cwd:process.cwd(), env:{HOME:home, XDG_STATE_HOME:'relative-airlock', PATH:'/usr/bin:/bin'}, signal:new AbortController().signal, timeoutMs:5000, maxBytes:4096});
     expect(result.code).toBe(0);
-    expect(await Bun.file(join(home, '.local', 'state', 'omp-prescan', 'audit.jsonl')).exists()).toBe(true);
+    expect(await Bun.file(join(home, '.local', 'state', 'airlock', 'audit.jsonl')).exists()).toBe(true);
   } finally { await rm(home, {recursive:true,force:true}); }
 });
 
@@ -143,13 +143,13 @@ test('expired confirmation cannot publish even when it later resolves', async ()
 test('confirmation keeps exact destination while audit receives one reversible display escape', async () => {
   const destination = '/tmp/line\nname\\suffix\u202ehidden';
   const id = 'id\n\u2066tail';
-  const home = await mkdtemp(join(tmpdir(), 'prescan-audit-')); const previous = process.env.XDG_STATE_HOME;
+  const home = await mkdtemp(join(tmpdir(), 'airlock-audit-')); const previous = process.env.XDG_STATE_HOME;
   try {
     process.env.XDG_STATE_HOME = home;
     const adapter:Adapter = async () => ({artifact:{...artifact,id,destination}, inspect:async () => [{severity:'confirm',code:'unknown-hash'}], publish:async () => {}, dispose:async () => {}});
     const result = await admit(adapter, {...request,destination}, {id:'call', confirm:async value => {expect(value.id).toBe(id); expect(value.destination).toBe(destination); return false;}}, audit);
     expect(result.artifact?.destination).toBe(destination);
-    const record = JSON.parse(await Bun.file(join(home, 'omp-prescan', 'audit.jsonl')).text());
+    const record = JSON.parse(await Bun.file(join(home, 'airlock', 'audit.jsonl')).text());
     expect(record.timestamp).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
     expect(record.outcome.artifact.destination).toBe(displayText(destination));
     expect(record.outcome.artifact.id).toBe(displayText(id));

@@ -77,7 +77,7 @@ export function gitAdapter(policy:Policy, options:Options = {}):Adapter {
     if (!request.destination && (!name || name === '.' || name === '..')) throw new Error('Missing destination');
     const destination = resolve(request.cwd, request.destination ?? name);
     const parent = dirname(destination);
-    const quarantine = await mkdtemp(join(parent, '.prescan-git-'));
+    const quarantine = await mkdtemp(join(parent, '.airlock-git-'));
     const stage = join(quarantine, 'clone'), template = join(quarantine, 'template'), scanDir = join(quarantine, 'scan');
     const env:Record<string,string> = {HOME:quarantine, PATH:'/usr/bin:/bin', LANG:'C', GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', GIT_TERMINAL_PROMPT:'0', GIT_ALLOW_PROTOCOL:'https'};
     if (options.caFile) env.GIT_SSL_CAINFO = options.caFile;

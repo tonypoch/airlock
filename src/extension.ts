@@ -5,6 +5,7 @@ import { audit } from './audit';
 import { gitAdapter } from './git';
 import { binaryAdapter } from './binary';
 import { ociAdapter } from './oci';
+import { reputationKey } from './reputation';
 
 export type Artifact = {id:string; source:string; destination:string; kind:Download['kind']};
 export type Confirm = (artifact:Artifact, reasons:readonly string[], signal:AbortSignal) => Promise<boolean>;
@@ -17,7 +18,7 @@ type Context = {cwd:string; mode?:string; hasUI?:boolean; ui?: {custom<T>(factor
 type Input = {kind?:unknown; source?:unknown; cwd?:unknown; destination?:unknown; platform?:unknown};
 type StringSchema = {optional():unknown};
 type Builder = {object(properties:Record<string, unknown>):unknown; string():StringSchema};
-type API = {zod:Builder; on(event:'tool_call', handler:(event:{toolName:string; input:unknown}, context:Context) => unknown):void; registerTool(tool:{name:string; label:string; description:string; parameters:unknown; approval:'exec'; execute(id:string, input:Input, signal:AbortSignal | undefined, update:unknown, ctx:Context):Promise<unknown>}):void};
+type API = {zod?:Builder; on(event:'tool_call', handler:(event:{toolName:string; input:unknown}, context:Context) => unknown):void; registerTool(tool:{name:string; label:string; description:string; parameters:unknown; approval:'exec'; execute(id:string, input:Input, signal:AbortSignal | undefined, update:unknown, ctx:Context):Promise<unknown>}):void};
 
 function request(input:Input, sessionCwd:string): Download | undefined {
   if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['kind','source','cwd','destination','platform'].includes(k))) return;
@@ -33,13 +34,13 @@ function displayArtifact(artifact:Artifact):Artifact {
   return {id:displayText(artifact.id), kind:artifact.kind, source:displayText(sanitizeSource(artifact.source)), destination:displayText(artifact.destination)};
 }
 
-export default function prescan(pi:API):void {
-  registerPrescan(pi, async (download, call) => {
+export default function airlock(pi:API):void {
+  registerAirlock(pi, async (download, call) => {
     try {
       const policy = await loadPolicy();
       const adapters:Record<Download['kind'], Adapter> = {
         git:gitAdapter(policy),
-        binary:binaryAdapter(policy, {fetch:globalThis.fetch, vtApiKey:process.env.OMP_PRESCAN_VT_API_KEY}),
+        binary:binaryAdapter(policy, {fetch:globalThis.fetch, vtApiKey:() => reputationKey(policy, download.source)}),
         oci:ociAdapter(policy),
       };
       return await admit(adapters[download.kind], download, call, audit);
@@ -51,17 +52,31 @@ export default function prescan(pi:API):void {
   });
 }
 
-export function registerPrescan(pi:API, execute:ExecuteDownload):void {
+export function registerAirlock(pi:API, execute:ExecuteDownload):void {
   let confirmationTail:Promise<void> = Promise.resolve();
   pi.on('tool_call', (event, ctx) => {
     if (event.toolName !== 'bash') return;
     const result = classify(event.input as BashInput, ctx.cwd);
     if (result.tag === 'native') return;
-    return {block:true, reason:result.tag === 'download' ? 'Download blocked; call prescan_download with structured arguments.' : result.reason};
+    return {block:true, reason:result.tag === 'download' ? 'Download blocked; call airlock_download with structured arguments.' : result.reason};
   });
   const t = pi.zod;
-  pi.registerTool({name:'prescan_download', label:'Prescan download', description:'Inspect and admit a Git, OCI, or binary artifact before publication.', approval:'exec',
-    parameters:t.object({kind:t.string(), source:t.string(), cwd:t.string().optional(), destination:t.string().optional(), platform:t.string().optional()}),
+  const parameters = t
+    ? t.object({kind:t.string(), source:t.string(), cwd:t.string().optional(), destination:t.string().optional(), platform:t.string().optional()})
+    : {
+      type:'object',
+      properties:{
+        kind:{type:'string'},
+        source:{type:'string'},
+        cwd:{type:'string'},
+        destination:{type:'string'},
+        platform:{type:'string'},
+      },
+      required:['kind','source'],
+      additionalProperties:false,
+    };
+  pi.registerTool({name:'airlock_download', label:'Airlock download', description:'Inspect and admit a Git, OCI, or binary artifact before publication.', approval:'exec',
+    parameters,
     async execute(id, input, signal, _update, ctx) {
       const download = request(input, ctx.cwd);
       if (!download) throw new Error('Invalid download request');

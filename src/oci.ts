@@ -150,7 +150,7 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
     const info = JSON.parse(await command([docker,'info','--format','{{json .}}'],dockerEnv,signal));
     const target = request.platform ?? `${String(info.OSType).toLowerCase()}/${String(info.Architecture).replace(/^x86_64$/,'amd64').replace(/^aarch64$/,'arm64')}`;
     if (!validPlatform(target)) throw new Error('Invalid daemon platform');
-    const dir = await mkdtemp(join(tmpdir(),'prescan-oci-'));
+    const dir = await mkdtemp(join(tmpdir(),'airlock-oci-'));
     const stage = join(dir,'stage'); const archive = join(dir,'scan.tar');
     let owned = true, cleanupFailed = false, committed = false;
     const dispose = async () => { if (owned) { owned = false; try { await rm(dir,{recursive:true,force:true}); } catch { cleanupFailed = true; } } if (cleanupFailed) throw new Error(committed ? 'Published image cleanup failed' : 'Cleanup failed'); };
@@ -249,7 +249,7 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         } catch (e) { scanSignals = [{severity:e instanceof IntegrityError ? 'block' : 'confirm',code:e instanceof IntegrityError ? 'integrity-mismatch' : 'scanner-unavailable'}]; }
         return [...scanSignals, ...(!policy.trustedRegistries.includes(ref.registry) ? [{severity:'confirm' as const,code:'untrusted-origin'}] : [])];
       }, publish:async (s:AbortSignal) => {
-        // The lock coordinates prescan publishers; unrelated same-UID Docker clients remain outside its scope.
+        // The lock coordinates airlock publishers; unrelated same-UID Docker clients remain outside its scope.
         const destinationKey = ociDestinationKey(request.source);
         if (!process.getuid) throw new Error('Invalid lock directory');
         const uid = process.getuid();
@@ -272,7 +272,7 @@ export function ociAdapter(policy:Policy, options:Options = {}):Adapter {
         }
         const homeEntry = await lstat(root);
         if (homeEntry.uid !== uid || (homeEntry.mode & 0o022)) throw new Error('Invalid lock directory');
-        for (const component of ['.local','state','omp-prescan','oci-locks']) {
+        for (const component of ['.local','state','airlock','oci-locks']) {
           root = join(root,component);
           try { await mkdir(root,{mode:0o700}); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
           const entry = await lstat(root);

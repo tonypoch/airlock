@@ -7,7 +7,7 @@ import { safeCode, type Audit } from './admission';
 export const audit:Audit = async entry => {
   const stateHome = process.env.XDG_STATE_HOME;
   const root = stateHome && isAbsolute(stateHome) ? stateHome : join(homedir(), '.local', 'state');
-  const directory = join(root, 'omp-prescan');
+  const directory = join(root, 'airlock');
   await mkdir(directory, {recursive:true, mode:0o700});
   const info = await lstat(directory);
   if (!info.isDirectory() || info.isSymbolicLink() || (process.getuid && info.uid !== process.getuid())) throw new Error('Invalid audit directory');

@@ -9,7 +9,7 @@ import { admit } from '../src/admission';
 const policy = {trustedGitOrigins:[] as string[], trustedRegistries:[], binaries:{}, reputation:{enabled:false, privateOrigins:[]}};
 async function cmd(cwd:string, ...args:string[]) { const p = Bun.spawn(args, {cwd, stdout:'pipe', stderr:'pipe', env:{...process.env, GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null', HOME:cwd}}); const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]); if (code) throw new Error(`${args[0]} failed: ${err}`); return out.trim(); }
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'prescan-git-test-')); const repo = join(root, 'repo'); await mkdir(repo);
+  const root = await mkdtemp(join(tmpdir(), 'airlock-git-test-')); const repo = join(root, 'repo'); await mkdir(repo);
   await cmd(root, 'openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout','key.pem','-out','cert.pem','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost');
   await cmd(repo,'git','init','-q'); await cmd(repo,'git','config','user.email','fixture@example.test'); await cmd(repo,'git','config','user.name','Fixture');
   await writeFile(join(repo,'README'),'scanned\n'); await writeFile(join(repo,'.gitattributes'),'README filter=marker\n'); await symlink('/etc/passwd',join(repo,'external')); await cmd(repo,'git','add','.'); await cmd(repo,'git','commit','-qm','scanned');
@@ -93,6 +93,6 @@ test('aborting staging copy cleans the quarantine before the adapter settles', a
     const watcher = watch(f.root,{recursive:true},(_event,name)=>{if (name?.toString().endsWith('/scan/large')) controller.abort();});
     try { await expect(gitAdapter(policy,{caFile:f.caFile})(f.request,controller.signal)).rejects.toThrow(); }
     finally {watcher.close();}
-    expect((await readdir(f.root)).filter(n=>n.startsWith('.prescan-git-'))).toEqual([]);
+    expect((await readdir(f.root)).filter(n=>n.startsWith('.airlock-git-'))).toEqual([]);
   } finally {await f.close();}
 }, 30000);

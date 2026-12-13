@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll } from 'bun:test';
 
-const work = mkdtempSync(join(tmpdir(), 'prescan-classify-'));
+const work = mkdtempSync(join(tmpdir(), 'airlock-classify-'));
 afterAll(() => rmSync(work, {recursive:true, force:true}));
 test('recognizes supported literal downloads', () => {
   expect(classify({command: 'git clone https://example.test/a.git "with space"'}, work)).toEqual({tag:'download', request:{kind:'git', source:'https://example.test/a.git', cwd:work, destination:'with space'}});

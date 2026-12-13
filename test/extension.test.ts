@@ -1,11 +1,11 @@
 import { expect, test } from 'bun:test';
-import prescan, { registerPrescan } from '../src/extension';
+import airlock, { registerAirlock } from '../src/extension';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll } from 'bun:test';
 
-const work = mkdtempSync(join(tmpdir(), 'prescan-extension-'));
+const work = mkdtempSync(join(tmpdir(), 'airlock-extension-'));
 mkdirSync(join(work, 'dir'));
 afterAll(() => rmSync(work, {recursive:true, force:true}));
 
@@ -28,19 +28,34 @@ function localDialog(key:string, observed?:string[][]) {
 test('registers a separate protected tool and a blocking Bash hook', () => {
   const handlers: Record<string, unknown> = {};
   const pi = {on: (name: string, handler: unknown) => {handlers[name] = handler;}, registerTool: (tool: {name:string}) => {handlers[tool.name] = tool;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
-  registerPrescan(pi, async () => ({status:'published', reasons:[]}));
+  registerAirlock(pi, async () => ({status:'published', reasons:[]}));
   expect(handlers.bash).toBeUndefined();
-  expect(handlers.prescan_download).toMatchObject({name:'prescan_download', approval:'exec'});
+  expect(handlers.airlock_download).toMatchObject({name:'airlock_download', approval:'exec'});
   const hook = handlers.tool_call as (event:unknown, ctx:unknown) => unknown;
   expect(hook({toolName:'bash',input:{command:'printf ok'}},{cwd:work})).toBeUndefined();
   expect(hook({toolName:'bash',input:{command:'git clone https://example.test/a'}},{cwd:work})).toMatchObject({block:true});
+});
+
+test('falls back to JSON Schema parameters when host API omits zod (Pi compatibility)', () => {
+  let registered: {name:string; parameters:unknown} | undefined;
+  const pi = {on: () => {}, registerTool: (tool: NonNullable<typeof registered>) => {registered = tool;}};
+  registerAirlock(pi, async () => ({status:'published', reasons:[]}));
+  expect(registered).toMatchObject({
+    name:'airlock_download',
+    parameters:{
+      type:'object',
+      required:['kind','source'],
+      additionalProperties:false,
+      properties:{kind:{type:'string'}, source:{type:'string'}, cwd:{type:'string'}, destination:{type:'string'}, platform:{type:'string'}},
+    },
+  });
 });
 
 test('only valid structured calls execute, with call identity and confirmation from context', async () => {
   let registered: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<unknown>} | undefined;
   const received: unknown[] = [];
   const pi = {on: () => {}, registerTool: (tool: NonNullable<typeof registered>) => {registered = tool;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
-  registerPrescan(pi, async (download, call) => { received.push([download, call.id, await call.confirm({id:'a',kind:'git',source:'safe',destination:'safe'}, ['unknown-hash'], new AbortController().signal)]); return {status:'published', reasons:['https://example.test/?secret=token'], artifact:{id:'private',kind:'git',source:'https://example.test/?secret=token',destination:'/private'}}; });
+  registerAirlock(pi, async (download, call) => { received.push([download, call.id, await call.confirm({id:'a',kind:'git',source:'safe',destination:'safe'}, ['unknown-hash'], new AbortController().signal)]); return {status:'published', reasons:['https://example.test/?secret=token'], artifact:{id:'private',kind:'git',source:'https://example.test/?secret=token',destination:'/private'}}; });
   if (!registered) throw new Error('tool not registered');
   const ctx = {cwd:work, mode:'tui', hasUI:true, ui:localDialog('a')};
   await expect(registered.execute('bad', {kind:'git',source:'http://bad'}, undefined, undefined, ctx)).rejects.toThrow();
@@ -57,7 +72,7 @@ test('only valid structured calls execute, with call identity and confirmation f
 test('confirmation is TUI-only, defaults to denial, and displays sanitized identity', async () => {
   let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
-  registerPrescan(pi, async (_request, call) => {
+  registerAirlock(pi, async (_request, call) => {
     const approved = await call.confirm({id:'id\x1b[31m',kind:'binary',source:'https://user:pass@example.test/file?token=hidden',destination:'/tmp/file'}, ['unknown-hash'], new AbortController().signal);
     return {status:approved ? 'published' : 'denied', reasons:['unknown-hash']};
   });
@@ -85,7 +100,7 @@ test('dialog abort and insufficient terminal space cannot approve', async () => 
   let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   const controller = new AbortController();
-  registerPrescan(pi, async (_request, call) => ({status:await call.confirm({id:'sha256:abc',kind:'binary',source:'https://example.test/a',destination:'/long/target'}, ['unknown-hash'], controller.signal) ? 'published' : 'denied', reasons:[]}));
+  registerAirlock(pi, async (_request, call) => ({status:await call.confirm({id:'sha256:abc',kind:'binary',source:'https://example.test/a',destination:'/long/target'}, ['unknown-hash'], controller.signal) ? 'published' : 'denied', reasons:[]}));
   if (!tool) throw new Error('tool not registered');
   const input = {kind:'binary',source:'https://example.test/a',destination:'target'};
   const custom = (abort:boolean) => async (factory:TestFactory, options:TestOptions) => {
@@ -105,7 +120,7 @@ test('dialog abort and insufficient terminal space cannot approve', async () => 
 test('concurrent confirmations are serialized and disposal denies only the current artifact', async () => {
   let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
-  registerPrescan(pi, async (_request, call) => ({status:await call.confirm({id:call.id,kind:'binary',source:'https://example.test/a',destination:call.id}, ['unknown-hash'], new AbortController().signal) ? 'published' : 'denied', reasons:[]}));
+  registerAirlock(pi, async (_request, call) => ({status:await call.confirm({id:call.id,kind:'binary',source:'https://example.test/a',destination:call.id}, ['unknown-hash'], new AbortController().signal) ? 'published' : 'denied', reasons:[]}));
   if (!tool) throw new Error('tool not registered');
   const ready = [Promise.withResolvers<TestDialog>(), Promise.withResolvers<TestDialog>()];
   const shown:string[][] = [];
@@ -138,7 +153,7 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
   process.env.XDG_CONFIG_HOME = join(work, 'config'); process.env.XDG_STATE_HOME = join(work, 'state');
   globalThis.fetch = (async () => new Response('scanned bytes')) as typeof fetch;
   try {
-    prescan(pi);
+    airlock(pi);
     if (!tool) throw new Error('tool not registered');
     let prompts = 0;
     const ui = {custom:async (factory:TestFactory, options:TestOptions) => {prompts++; return localDialog('a').custom(factory, options);}};
@@ -161,14 +176,14 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
   }
 });
 
-test('default factory passes the configured Prescan reputation key to the real adapter', async () => {
+test('default factory passes the configured Airlock reputation key to the real adapter', async () => {
   let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
-  const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.OMP_PRESCAN_VT_API_KEY;
+  const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.AIRLOCK_VT_API_KEY;
   const config = join(work, 'vt-config');
-  mkdirSync(join(config, 'omp-prescan'), {recursive:true});
-  writeFileSync(join(config, 'omp-prescan', 'policy.json'), JSON.stringify({reputation:{enabled:true}}));
-  process.env.XDG_CONFIG_HOME = config; process.env.XDG_STATE_HOME = join(work, 'state'); process.env.OMP_PRESCAN_VT_API_KEY = 'fixture-key';
+  mkdirSync(join(config, 'airlock'), {recursive:true});
+  writeFileSync(join(config, 'airlock', 'policy.json'), JSON.stringify({reputation:{enabled:true}}));
+  process.env.XDG_CONFIG_HOME = config; process.env.XDG_STATE_HOME = join(work, 'state'); process.env.AIRLOCK_VT_API_KEY = 'fixture-key';
   let suppliedKey:string | null = null;
   globalThis.fetch = (async (input, init) => {
     if (String(input).startsWith('https://www.virustotal.com/')) {
@@ -178,7 +193,7 @@ test('default factory passes the configured Prescan reputation key to the real a
     return new Response('fixture');
   }) as typeof fetch;
   try {
-    prescan(pi);
+    airlock(pi);
     if (!tool) throw new Error('tool not registered');
     await tool.execute('vt', {kind:'binary',source:'https://example.test/fixture',destination:'vt-output'}, undefined, undefined, {cwd:work, mode:'print', hasUI:false});
     expect(suppliedKey).toBe('fixture-key');
@@ -187,6 +202,35 @@ test('default factory passes the configured Prescan reputation key to the real a
     globalThis.fetch = oldFetch;
     if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
     if (oldState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = oldState;
-    if (oldKey === undefined) delete process.env.OMP_PRESCAN_VT_API_KEY; else process.env.OMP_PRESCAN_VT_API_KEY = oldKey;
+    if (oldKey === undefined) delete process.env.AIRLOCK_VT_API_KEY; else process.env.AIRLOCK_VT_API_KEY = oldKey;
+  }
+});
+
+test('named-secret failures do not use an environment key or silently publish', async () => {
+  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
+  const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.AIRLOCK_VT_API_KEY;
+  const config = join(work, 'named-vt-config');
+  mkdirSync(join(config, 'airlock'), {recursive:true});
+  writeFileSync(join(config, 'airlock', 'policy.json'), JSON.stringify({binaries:{'https://example.test/fixture':{sha256:new Bun.CryptoHasher('sha256').update('fixture').digest('hex')}},reputation:{enabled:true,secretName:'missing-test-secret'}}));
+  process.env.XDG_CONFIG_HOME = config; process.env.XDG_STATE_HOME = join(work, 'state'); process.env.AIRLOCK_VT_API_KEY = 'must-not-fall-back';
+  let reputationRequests = 0;
+  globalThis.fetch = (async input => {
+    if (String(input).startsWith('https://www.virustotal.com/')) {reputationRequests++; throw new Error('unexpected reputation request');}
+    return new Response('fixture');
+  }) as typeof fetch;
+  try {
+    airlock(pi);
+    if (!tool) throw new Error('tool not registered');
+    const result = await tool.execute('named-vt', {kind:'binary',source:'https://example.test/fixture',destination:'named-vt-output'}, undefined, undefined, {cwd:work, mode:'print', hasUI:false});
+    expect(result).toMatchObject({isError:true,details:{reasons:['reputation-unavailable']}});
+    expect(await Bun.file(join(work, 'named-vt-output')).exists()).toBe(false);
+    expect(reputationRequests).toBe(0);
+    expect(JSON.stringify(result)).not.toContain('must-not-fall-back');
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
+    if (oldState === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = oldState;
+    if (oldKey === undefined) delete process.env.AIRLOCK_VT_API_KEY; else process.env.AIRLOCK_VT_API_KEY = oldKey;
   }
 });

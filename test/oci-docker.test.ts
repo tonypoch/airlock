@@ -9,9 +9,9 @@ import { ociAdapter as createOciAdapter } from '../src/oci';
 import { interpretTrivy } from '../src/trivy';
 import { admit, admitWithTimeouts, IntegrityError } from '../src/admission';
 
-const host = process.env.PRESCAN_TEST_DOCKER_HOST;
+const host = process.env.AIRLOCK_TEST_DOCKER_HOST;
 const sha = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
-const deps = resolve('.superpowers/sdd/2026-11-30-prescan-hook/deps');
+const deps = resolve(process.env.AIRLOCK_TEST_DEPS ?? '.superpowers/sdd/2026-11-30-prescan-hook/deps');
 function tar(name:string, content:Buffer) {
   const h = Buffer.alloc(512); h.write(name,0); h.write('0000644\0',100); h.write('0000000\0',108); h.write('0000000\0',116); h.write(content.length.toString(8).padStart(11,'0')+'\0',124); h.write('00000000000\0',136); h.fill(32,148,156); h[156]=48; h.write('ustar\0',257); h.write('00',263); h.write([...h].reduce((a,b)=>a+b,0).toString(8).padStart(6,'0')+'\0 ',148);
   return Buffer.concat([h,content,Buffer.alloc((512-content.length%512)%512),Buffer.alloc(1024)]);
@@ -194,7 +194,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await rm(relayPath,{force:true});
     relay = await listenRelay();
     const afterRestart = await adapter({kind:'oci',source:restartSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
-    const lockRoot = join(dir,'.local','state','omp-prescan','oci-locks');
+    const lockRoot = join(dir,'.local','state','airlock','oci-locks');
     const lock = join(lockRoot,createHash('sha256').update(`${process.getuid?.()}:${relayPath}:${restartSource}`).digest('hex'));
     await rm(lockRoot,{recursive:true});
     await symlink(dir,lockRoot);

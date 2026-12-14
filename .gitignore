@@ -12,6 +12,14 @@
 /coverage/
 *.tsbuildinfo
 
+# Python cache and tooling artifacts (for .hermes-plugin)
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.venv/
+
 # Logs and temporary files
 *.log
 npm-debug.log*
@@ -19,10 +27,17 @@ bun-debug.log*
 .tmp/
 tmp/
 
-# Local environment and secret files
+# Local environment, credentials, and secret files
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+auth.json
+agent.db
+secrets.yml
+secrets.yaml
+mcp.json
 
 # OS and editor artifacts
 .DS_Store

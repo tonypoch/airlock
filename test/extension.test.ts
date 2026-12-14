@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import airlock, { registerAirlock } from '../src/extension';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll } from 'bun:test';
@@ -62,6 +62,23 @@ test('only valid structured calls execute, with call identity and confirmation f
   await expect(registered.execute('bad', {kind:'git',source:'https:example.test/a'}, undefined, undefined, ctx)).rejects.toThrow();
   await expect(registered.execute('bad', {kind:'oci',source:'alpine',destination:'x'}, undefined, undefined, ctx)).rejects.toThrow();
   await expect(registered.execute('bad', {kind:'git',source:'https://example.test/a',cwd:'missing'}, undefined, undefined, ctx)).rejects.toThrow();
+  await expect(registered.execute('bad', {kind:'binary',source:'https://example.test/a',destination:'../escape'}, undefined, undefined, ctx)).rejects.toThrow();
+  await expect(registered.execute('bad', {kind:'binary',source:'https://example.test/a',destination:'/tmp/outside-work'}, undefined, undefined, ctx)).rejects.toThrow();
+  const prevConfigHome = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = work;
+  try {
+    await expect(registered.execute('bad', {kind:'git',source:'https://example.test/org/airlock.git'}, undefined, undefined, ctx)).rejects.toThrow();
+  } finally {
+    if (prevConfigHome === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevConfigHome;
+  }
+  const outsideDir = mkdtempSync(join(tmpdir(), 'airlock-outside-'));
+  symlinkSync(outsideDir, join(work, 'escape-link'));
+  try {
+    await expect(registered.execute('bad', {kind:'binary',source:'https://example.test/a',destination:'escape-link/file'}, undefined, undefined, ctx)).rejects.toThrow();
+  } finally {
+    rmSync(join(work, 'escape-link'), {force:true});
+    rmSync(outsideDir, {recursive:true, force:true});
+  }
   expect(received).toHaveLength(0);
   const result = await registered.execute('call-1', {kind:'git',source:'https://example.test/a',cwd:'dir'}, undefined, undefined, ctx);
   expect(JSON.stringify(result)).not.toContain('secret');

@@ -1,7 +1,7 @@
 {
   "name": "airlock",
   "version": "0.1.0",
-  "description": "Artifact admission control and quarantine plugin for OMP and Pi: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
+  "description": "Artifact admission control and quarantine plugin for OMP, Pi, Claude Code, Codex CLI, OpenCode, Antigravity, and Hermes Agent: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tonypoch/airlock.git"
@@ -16,6 +16,12 @@
     "omp-plugin",
     "pi-package",
     "pi-extension",
+    "claude-code-plugin",
+    "codex-plugin",
+    "opencode-plugin",
+    "antigravity-plugin",
+    "hermes-plugin",
+    "mcp",
     "airlock",
     "security",
     "quarantine",
@@ -24,6 +30,17 @@
   ],
   "files": [
     "README.md",
+    "plugin.json",
+    "hooks.json",
+    "mcp_config.json",
+    ".mcp.json",
+    ".claude-plugin",
+    ".codex-plugin",
+    ".codex",
+    ".opencode",
+    ".hermes-plugin",
+    "hooks",
+    "rules",
     "src"
   ],
   "omp": {

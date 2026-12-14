@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "airlock": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec bun \"${PLUGIN_ROOT:?PLUGIN_ROOT is required}/src/hosts/mcp-server.ts\""
+      ]
+    }
+  }
+}

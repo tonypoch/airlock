@@ -62,11 +62,111 @@ function literal(node: Parser.SyntaxNode): string | undefined {
   return;
 }
 
+const baseName = (exe: string | undefined): string | undefined => exe === undefined ? undefined : (exe.includes('/') ? exe.split('/').pop() : exe);
+const wrappers = new Set(['command', 'env', 'exec', 'nohup', 'nice', 'timeout', 'sudo']);
+function unwrapCommand(executable: string | undefined, args: (string | undefined)[], rawArgs: Parser.SyntaxNode[]): { executable: string | undefined; args: (string | undefined)[]; wrapped: boolean; splitStrings: string[]; splitReject: boolean } {
+  let current = executable;
+  let currentArgs = args;
+  let currentNodes: (Parser.SyntaxNode | undefined)[] = rawArgs;
+  let wrapped = false;
+  const splitStrings: string[] = [];
+  let splitReject = false;
+  for (let depth = 0; depth < 8 && current; depth++) {
+    const base = baseName(current);
+    if (!base || !wrappers.has(base)) break;
+    let i = 0;
+    if (base === 'command') {
+      while (i < currentArgs.length && currentArgs[i]?.startsWith('-') && currentArgs[i] !== '--') {
+        if (currentArgs[i] === '-v' || currentArgs[i] === '-V') return {executable:current, args:currentArgs, wrapped, splitStrings, splitReject};
+        i++;
+      }
+      if (currentArgs[i] === '--') i++;
+    } else if (base === 'env') {
+      while (i < currentArgs.length) {
+        const a = currentArgs[i];
+        const rawText = currentNodes[i]?.text ?? '';
+        if (a === undefined) {
+          if (/^(?:-S|--split-string(?:=|$))/.test(rawText)) {
+            splitReject = true;
+            return {executable:undefined, args:[], wrapped:true, splitStrings, splitReject};
+          }
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawText)) { i++; continue; }
+          return {executable:undefined, args:[], wrapped:true, splitStrings, splitReject};
+        }
+        if (a === '--') { i++; break; }
+        if (a === '-S' || a === '--split-string') {
+          const next = currentArgs[i + 1];
+          if (next === undefined) splitReject = true;
+          else splitStrings.push(next);
+          i += 2;
+          continue;
+        }
+        if (a.startsWith('--split-string=')) {
+          splitStrings.push(a.slice('--split-string='.length));
+          i++;
+          continue;
+        }
+        if (/^-S.+/.test(a)) {
+          splitStrings.push(a.slice(2));
+          i++;
+          continue;
+        }
+        if (a === '-u' || a === '--unset' || a === '-C' || a === '--chdir') { i += 2; continue; }
+        if (a.startsWith('-')) { i++; continue; }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { i++; continue; }
+        break;
+      }
+    } else if (base === 'exec') {
+      while (i < currentArgs.length) {
+        const a = currentArgs[i];
+        if (a === '--') { i++; break; }
+        if (a === '-a') { i += 2; continue; }
+        if (a?.startsWith('-')) { i++; continue; }
+        break;
+      }
+    } else if (base === 'nohup') {
+      if (currentArgs[i] === '--') i++;
+    } else if (base === 'nice') {
+      while (i < currentArgs.length) {
+        const a = currentArgs[i];
+        if (a === '--') { i++; break; }
+        if (a === '-n' || a === '--adjustment') { i += 2; continue; }
+        if (a?.startsWith('-')) { i++; continue; }
+        break;
+      }
+    } else if (base === 'timeout') {
+      while (i < currentArgs.length) {
+        const a = currentArgs[i];
+        if (a === '--') { i++; break; }
+        if (a === '-k' || a === '--kill-after' || a === '-s' || a === '--signal') { i += 2; continue; }
+        if (a?.startsWith('-')) { i++; continue; }
+        break;
+      }
+      if (i < currentArgs.length) i++;
+    } else if (base === 'sudo') {
+      while (i < currentArgs.length) {
+        const a = currentArgs[i];
+        if (a === '--') { i++; break; }
+        if (a === '-u' || a === '-g' || a === '-C' || a === '-D' || a === '-h' || a === '-p' || a === '-R' || a === '-r' || a === '-t' || a === '-T' || a === '-U') { i += 2; continue; }
+        if (a?.startsWith('-')) { i++; continue; }
+        if (a && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { i++; continue; }
+        break;
+      }
+    }
+    if (i >= currentArgs.length) break;
+    current = currentArgs[i];
+    currentArgs = currentArgs.slice(i + 1);
+    currentNodes = currentNodes.slice(i + 1);
+    wrapped = true;
+  }
+  return {executable:current, args:currentArgs, wrapped, splitStrings, splitReject};
+}
+
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'];
 const dockerValueOptions = ['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'];
 const gitFlagOptions = ['--bare', '--no-pager', '--paginate', '-p', '-P', '--no-advice', '--no-replace-objects', '--no-optional-locks', '--no-lazy-fetch', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
 const dockerFlagOptions = ['-D', '--debug', '--tls', '--tlsverify', '--disable-content-trust', '--version', '-v', '--help'];
-function subcommand(executable: string | undefined, args: (string | undefined)[]): string | undefined {
+function subcommand(executable: string | undefined, args: (string | undefined)[]): { name: string; next: string | undefined } | undefined {
   const values = executable === 'git' ? gitValueOptions : dockerValueOptions;
   const flags = executable === 'git' ? gitFlagOptions : dockerFlagOptions;
   for (let i = 0; i < args.length; i++) {
@@ -79,11 +179,12 @@ function subcommand(executable: string | undefined, args: (string | undefined)[]
     if (executable === 'docker' && equal > 0 && flags.includes(arg.slice(0, equal))) continue;
     if (executable === 'git' && /^-[Cc].+/.test(arg)) continue;
     if (executable === 'docker' && /^-[Hcl].+/.test(arg)) continue;
-    return arg;
+    return {name:arg, next:args[i + 1]};
   }
 }
 
-export function classify(input: BashInput, sessionCwd: string): Selection {
+export function classify(input: BashInput, sessionCwd: string, depth: number = 0): Selection {
+  if (depth > 4) return reject();
   if (!parser) return {tag:'reject', reason:'Bash parser unavailable'};
   let root: Parser.SyntaxNode;
   try { root = parser.parse(input.command).rootNode; } catch { return {tag:'reject', reason:'Bash parser unavailable'}; }
@@ -94,11 +195,23 @@ export function classify(input: BashInput, sessionCwd: string): Selection {
   for (const command of commands) {
     const name = command.childForFieldName('name');
     const args = command.childrenForFieldName('argument');
-    const executable = name && literal(name);
-    const values = args.map(literal);
+    const rawExecutable = name && literal(name);
+    const rawValues = args.map(literal);
+    const unwrapped = unwrapCommand(rawExecutable, rawValues, args);
+    if (unwrapped.splitReject) return reject();
+    for (const splitCmd of unwrapped.splitStrings) {
+      if (classify({command:splitCmd}, sessionCwd, depth + 1).tag !== 'native') return reject();
+    }
+    const pathQualified = !!unwrapped.executable && unwrapped.executable.includes('/');
+    const executable = baseName(unwrapped.executable);
+    const values = unwrapped.args;
     const first = values[0];
-    const recognized = (executable === 'git' && subcommand(executable, values) === 'clone') || (executable === 'docker' && subcommand(executable, values) === 'pull') || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
+    const sub = executable === 'git' || executable === 'docker' ? subcommand(executable, values) : undefined;
+    const recognized = (executable === 'git' && sub?.name === 'clone')
+      || (executable === 'docker' && (sub?.name === 'pull' || (sub?.name === 'image' && sub.next === 'pull')))
+      || ((executable === 'curl' || executable === 'wget') && first !== '--version' && first !== '--help');
     if (!recognized) continue;
+    if (unwrapped.wrapped || pathQualified) return reject();
     const standalone = commands.length === 1 && command.parent?.type === 'program' && root.namedChildren.filter(n => n.type !== 'comment').length === 1 && !root.children.some(n => n.type === '&' || n.type === ';') && !command.namedChildren.some(n => n.type === 'variable_assignment' || n.type.includes('redirect'));
     if (standalone && executable === 'curl' && values.length === 3 && (first === '-q' || first === '--disable') && (values[1] === '--head' || values[1] === '-I') && values[2] !== undefined && !/[\[\]{}]/.test(values[2]) && webUrl(values[2], true)) continue;
     if (standalone && executable === 'wget' && values.length === 4 && first === '--no-config' && ((values[1] === '--spider' && values[2] === '--max-redirect=0') || (values[1] === '--max-redirect=0' && values[2] === '--spider')) && values[3] !== undefined && webUrl(values[3], true)) continue;

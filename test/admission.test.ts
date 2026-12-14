@@ -39,7 +39,14 @@ test('integrity failure blocks and raw errors never escape', async () => {
 
 test('policy defaults and rejects malformed policy', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'airlock-config-')); const previous = process.env.XDG_CONFIG_HOME;
-  try { process.env.XDG_CONFIG_HOME = dir; expect((await loadPolicy()).reputation.enabled).toBe(false); await Bun.write(join(dir, 'airlock', 'policy.json'), '{"trustedGitOrigins":["http://example.test"]}'); await expect(loadPolicy()).rejects.toThrow(); }
+  try {
+    process.env.XDG_CONFIG_HOME = dir;
+    expect((await loadPolicy()).reputation.enabled).toBe(false);
+    await Bun.write(join(dir, 'airlock', 'policy.json'), '{"trustedGitOrigins":["http://example.test"]}');
+    await expect(loadPolicy()).rejects.toThrow();
+    await Bun.write(join(dir, 'airlock', 'policy.json'), '{"binaries":{"https://example.test/a":{"signatureUrl":"https://user:pass@example.test/a.sig"}}}');
+    await expect(loadPolicy()).rejects.toThrow();
+  }
   finally { if (previous === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous; await rm(dir, {recursive:true,force:true}); }
 });
 

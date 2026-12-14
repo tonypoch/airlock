@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "airlock": {
+      "command": "bun",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/src/hosts/mcp-server.ts"
+      ]
+    }
+  }
+}

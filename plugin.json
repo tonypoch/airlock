@@ -1,0 +1,10 @@
+{
+  "name": "airlock",
+  "version": "0.1.0",
+  "description": "Artifact admission control and quarantine plugin for Antigravity, OMP, Pi, Claude Code, Codex, and OpenCode.",
+  "homepage": "https://github.com/tonypoch/airlock#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tonypoch/airlock"
+  }
+}

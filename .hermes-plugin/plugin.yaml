@@ -1,0 +1,8 @@
+name: airlock
+version: "0.1.0"
+description: Artifact admission control and quarantine plugin for Hermes Agent
+author: tonypoch
+provides_hooks:
+  - pre_tool_call
+provides_tools:
+  - airlock_download

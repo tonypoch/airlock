@@ -1,0 +1,29 @@
+{
+  "name": "airlock",
+  "version": "0.1.0",
+  "description": "Artifact admission control and quarantine plugin: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
+  "homepage": "https://github.com/tonypoch/airlock#readme",
+  "repository": "https://github.com/tonypoch/airlock",
+  "keywords": [
+    "airlock",
+    "security",
+    "quarantine",
+    "supply-chain",
+    "trivy",
+    "mcp"
+  ],
+  "mcpServers": "./.codex-plugin/mcp-servers.json",
+  "hooks": "./.codex/hooks.json",
+  "interface": {
+    "displayName": "Airlock",
+    "shortDescription": "Quarantine and verify Git repos, OCI images, and binaries before publication",
+    "longDescription": "Airlock intercepts recognized Bash downloads and routes Git repositories, OCI images, and standalone binaries through offline Trivy scanning, integrity and signature verification, optional hash-only VirusTotal checks, and explicit user confirmation.",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/tonypoch/airlock"
+  }
+}

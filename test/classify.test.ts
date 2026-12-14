@@ -44,3 +44,42 @@ test('rejects nonexistent or non-directory working directories only for recogniz
   expect(classify({command:'git clone https://example.test/a', cwd:__filename}, work).tag).toBe('reject');
   expect(classify({command:'echo ok', cwd:'missing'}, work).tag).toBe('native');
 });
+
+test('rejects path-qualified downloaders, docker image pull, and shell wrapper bypasses', () => {
+  for (const command of [
+    '/usr/bin/git clone https://example.test/a',
+    '/usr/bin/curl -o x https://example.test/a',
+    '/bin/wget -O x https://example.test/a',
+    '/usr/bin/docker pull alpine:latest',
+    './curl -q --head https://example.test/a',
+    'docker image pull alpine:latest',
+    'docker -H unix:///var/run/docker.sock image pull alpine:latest',
+    'env FOO=1 git clone https://example.test/a',
+    'command curl -o x https://example.test/a',
+    'exec wget -O x https://example.test/a',
+    'nohup docker pull alpine:latest',
+    'timeout 30 curl https://example.test/a',
+    'sudo git clone https://example.test/a',
+    'nice -n 5 env FOO=1 /usr/bin/curl https://example.test/a',
+    'env -S "curl -o x https://example.test/a"',
+    'env --split-string="git clone https://example.test/a"',
+    'env -S"$DYNAMIC"',
+    'env FOO="$BAR" curl -o x https://example.test/a',
+  ]) {
+    expect(classify({command}, work).tag).toBe('reject');
+  }
+  for (const command of [
+    '/usr/bin/git status',
+    '/usr/bin/curl --version',
+    'docker image ls',
+    'command -v git',
+    'command -V curl',
+    'env FOO=1 git status',
+    'env FOO="$BAR" printf ok',
+    'env -S "printf ok"',
+    'timeout 10 printf ok',
+    'sudo docker ps',
+  ]) {
+    expect(classify({command}, work).tag).toBe('native');
+  }
+});

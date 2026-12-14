@@ -1,0 +1,16 @@
+{
+  "airlock": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun ./src/hosts/hook-cli.ts --host=antigravity",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|bash|shell|shell_command|local_shell|exec_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'exec bun \"${CODEX_PLUGIN_ROOT:?CODEX_PLUGIN_ROOT is required}/src/hosts/hook-cli.ts\" --host=codex'",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

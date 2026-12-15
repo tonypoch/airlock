@@ -195,7 +195,7 @@ export function classify(input: BashInput, sessionCwd: string, depth: number = 0
   for (const command of commands) {
     const name = command.childForFieldName('name');
     const args = command.childrenForFieldName('argument');
-    const rawExecutable = name && literal(name);
+    const rawExecutable = name ? literal(name) : undefined;
     const rawValues = args.map(literal);
     const unwrapped = unwrapCommand(rawExecutable, rawValues, args);
     if (unwrapped.splitReject) return reject();

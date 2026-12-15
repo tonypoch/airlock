@@ -52,7 +52,7 @@ test('falls back to JSON Schema parameters when host API omits zod (Pi compatibi
 });
 
 test('only valid structured calls execute, with call identity and confirmation from context', async () => {
-  let registered: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<unknown>} | undefined;
+  let registered: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<unknown>} | undefined;
   const received: unknown[] = [];
   const pi = {on: () => {}, registerTool: (tool: NonNullable<typeof registered>) => {registered = tool;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   registerAirlock(pi, async (download, call) => { received.push([download, call.id, await call.confirm({id:'a',kind:'git',source:'safe',destination:'safe'}, ['unknown-hash'], new AbortController().signal)]); return {status:'published', reasons:['https://example.test/?secret=token'], artifact:{id:'private',kind:'git',source:'https://example.test/?secret=token',destination:'/private'}}; });
@@ -87,7 +87,7 @@ test('only valid structured calls execute, with call identity and confirmation f
 });
 
 test('confirmation is TUI-only, defaults to denial, and displays sanitized identity', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   registerAirlock(pi, async (_request, call) => {
     const approved = await call.confirm({id:'id\x1b[31m',kind:'binary',source:'https://user:pass@example.test/file?token=hidden',destination:'/tmp/file'}, ['unknown-hash'], new AbortController().signal);
@@ -114,7 +114,7 @@ test('confirmation is TUI-only, defaults to denial, and displays sanitized ident
 });
 
 test('dialog abort and insufficient terminal space cannot approve', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   const controller = new AbortController();
   registerAirlock(pi, async (_request, call) => ({status:await call.confirm({id:'sha256:abc',kind:'binary',source:'https://example.test/a',destination:'/long/target'}, ['unknown-hash'], controller.signal) ? 'published' : 'denied', reasons:[]}));
@@ -135,7 +135,7 @@ test('dialog abort and insufficient terminal space cannot approve', async () => 
 });
 
 test('concurrent confirmations are serialized and disposal denies only the current artifact', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   registerAirlock(pi, async (_request, call) => ({status:await call.confirm({id:call.id,kind:'binary',source:'https://example.test/a',destination:call.id}, ['unknown-hash'], new AbortController().signal) ? 'published' : 'denied', reasons:[]}));
   if (!tool) throw new Error('tool not registered');
@@ -164,11 +164,11 @@ test('concurrent confirmations are serialized and disposal denies only the curre
 });
 
 test('default factory denies unknown binaries outside TUI and publishes only after explicit approval', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME;
   process.env.XDG_CONFIG_HOME = join(work, 'config'); process.env.XDG_STATE_HOME = join(work, 'state');
-  globalThis.fetch = (async () => new Response('scanned bytes')) as typeof fetch;
+  globalThis.fetch = (async () => new Response('scanned bytes')) as unknown as typeof fetch;
   try {
     airlock(pi);
     if (!tool) throw new Error('tool not registered');
@@ -194,7 +194,7 @@ test('default factory denies unknown binaries outside TUI and publishes only aft
 });
 
 test('default factory passes the configured Airlock reputation key to the real adapter', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.AIRLOCK_VT_API_KEY;
   const config = join(work, 'vt-config');
@@ -213,7 +213,7 @@ test('default factory passes the configured Airlock reputation key to the real a
     airlock(pi);
     if (!tool) throw new Error('tool not registered');
     await tool.execute('vt', {kind:'binary',source:'https://example.test/fixture',destination:'vt-output'}, undefined, undefined, {cwd:work, mode:'print', hasUI:false});
-    expect(suppliedKey).toBe('fixture-key');
+    expect(suppliedKey as string | null).toBe('fixture-key');
     expect(await Bun.file(join(work, 'vt-output')).exists()).toBe(false);
   } finally {
     globalThis.fetch = oldFetch;
@@ -224,7 +224,7 @@ test('default factory passes the configured Airlock reputation key to the real a
 });
 
 test('named-secret failures do not use an environment key or silently publish', async () => {
-  let tool: {execute:(id:string, input:unknown, signal:AbortSignal|undefined, update:unknown, ctx:unknown) => Promise<any>} | undefined;
+  let tool: {execute:(id:string, input:any, signal:AbortSignal|undefined, update:unknown, ctx:any) => Promise<any>} | undefined;
   const pi = {on: () => {}, registerTool: (value:NonNullable<typeof tool>) => {tool = value;}, zod: {object: () => ({}), string: () => ({optional: () => ({})})}};
   const oldFetch = globalThis.fetch, oldConfig = process.env.XDG_CONFIG_HOME, oldState = process.env.XDG_STATE_HOME, oldKey = process.env.AIRLOCK_VT_API_KEY;
   const config = join(work, 'named-vt-config');

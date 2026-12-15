@@ -1,6 +1,25 @@
 # Airlock
 
+[![CI](https://github.com/tonypoch/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/tonypoch/airlock/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Airlock is an artifact admission control and quarantine plugin for **OMP (Oh-My-Pi)**, **Pi**, **Claude Code**, **Codex CLI**, **OpenCode**, **Antigravity**, and **Hermes Agent**. It adds a dedicated `airlock_download` tool and blocks recognized download commands in each agent's native shell tool. It stages an artifact in isolation, verifies its integrity and security findings, and publishes only the exact inspected bytes. It is not a general network sandbox.
+
+## Quickstart
+
+```sh
+# 1. Install dependencies (Linux + Bun required)
+bun install
+
+# 2. Provision the offline Trivy vulnerability database used by Airlock
+trivy image --download-db-only --cache-dir ~/.cache/airlock/trivy
+
+# 3. (Optional) Copy and customize the starter policy
+mkdir -p ~/.config/airlock
+cp examples/policy.json ~/.config/airlock/policy.json
+```
+
+Then connect Airlock to your coding agent below.
 
 ## Supported Agents
 
@@ -197,3 +216,8 @@ This lexical hook does not intercept every possible downloader, arbitrary script
 ## Audit and diagnostics
 
 Admission outcomes are appended as JSON lines to `$XDG_STATE_HOME/airlock/audit.jsonl`, or `~/.local/state/airlock/audit.jsonl` by default, with restricted directory/file permissions. Audit write failures do not override the admission result. Results expose sanitized source, artifact ID, destination, status and local reason codes, not scanner reports or command stderr. If a download fails, check policy syntax, local executable paths, the offline Trivy cache, TLS, destination permissions and Docker socket access. `scanner-unavailable`, `inspection-unavailable`, and reputation/signature availability reasons require an informed confirmation decision; `integrity-mismatch` is a hard block. An `admission-error` does not publish an artifact.
+
+## Security and License
+
+- See [SECURITY.md](SECURITY.md) for the security model, scope, and private vulnerability reporting instructions.
+- Licensed under the [MIT License](LICENSE).

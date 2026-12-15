@@ -6,6 +6,8 @@ import { dlopen, FFIType, ptr } from 'bun:ffi';
 import { IntegrityError, type Adapter, type Signal } from './admission';
 import type { Policy } from './config';
 
+export type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
 const MAX_BINARY = 100 * 1024 * 1024;
 const MAX_METADATA = 1024 * 1024;
 const TIMEOUT = 60_000;
@@ -23,7 +25,7 @@ function bounded<T>(operation:()=>Promise<T>, signal:AbortSignal):Promise<T> {
   Promise.resolve().then(() => { if (signal.aborted) throw new Error('Cancelled'); return operation(); }).then(value => {signal.removeEventListener('abort', abort); resolve(value);}, error => {signal.removeEventListener('abort', abort); reject(error);});
   return result;
 }
-async function response(fetcher:typeof fetch, url:string, signal:AbortSignal, headers?:HeadersInit):Promise<Response> {
+async function response(fetcher:Fetcher, url:string, signal:AbortSignal, headers?:HeadersInit):Promise<Response> {
   httpsUrl(url);
   const result = await bounded(() => fetcher(url, {method:'GET', redirect:'error', signal, ...(headers ? {headers} : {})}), signal);
   if (result.redirected || (result.status >= 300 && result.status < 400)) throw new Error('Redirect rejected');
@@ -43,7 +45,7 @@ async function consume(response:Response, limit:number, signal:AbortSignal, acce
   } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 class InvalidSignature extends Error {}
-async function signatureBytes(fetcher:typeof fetch, url:string, signal:AbortSignal):Promise<Uint8Array> {
+async function signatureBytes(fetcher:Fetcher, url:string, signal:AbortSignal):Promise<Uint8Array> {
   const result = await response(fetcher,url,signal);
   if (result.status === 404 || result.status === 410 || (result.ok && !result.body)) throw new InvalidSignature();
   const chunks:Uint8Array[] = []; let size = 0;
@@ -61,7 +63,7 @@ async function digest(path:string, signal:AbortSignal):Promise<string> {
 }
 const sig = (severity:Signal['severity'], code:string):Signal => ({severity,code});
 
-export function binaryAdapter(policy:Policy, services:{fetch:typeof fetch; vtApiKey?:string | (()=>Promise<string | undefined>)}):Adapter {
+export function binaryAdapter(policy:Policy, services:{fetch:Fetcher; vtApiKey?:string | (()=>Promise<string | undefined>)}):Adapter {
   return async (request, outerSignal) => {
     if (request.kind !== 'binary') throw new Error('Invalid binary request');
     const url = httpsUrl(request.source);

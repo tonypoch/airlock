@@ -11,7 +11,10 @@ import { admit, admitWithTimeouts, IntegrityError } from '../src/admission';
 
 const host = process.env.AIRLOCK_TEST_DOCKER_HOST;
 const sha = (data:Uint8Array) => `sha256:${createHash('sha256').update(data).digest('hex')}`;
-const deps = resolve(process.env.AIRLOCK_TEST_DEPS ?? '.superpowers/sdd/2026-11-30-prescan-hook/deps');
+const deps = process.env.AIRLOCK_TEST_DEPS ? resolve(process.env.AIRLOCK_TEST_DEPS) : undefined;
+const trivyBin = deps ? join(deps, 'usr/bin/trivy') : '/usr/bin/trivy';
+const trivyCache = deps ? join(deps, 'trivy-cache') : join(process.env.HOME ?? tmpdir(), '.cache/airlock/trivy');
+const skopeoBin = deps ? join(deps, 'usr/bin/skopeo') : '/usr/bin/skopeo';
 function tar(name:string, content:Buffer) {
   const h = Buffer.alloc(512); h.write(name,0); h.write('0000644\0',100); h.write('0000000\0',108); h.write('0000000\0',116); h.write(content.length.toString(8).padStart(11,'0')+'\0',124); h.write('00000000000\0',136); h.fill(32,148,156); h[156]=48; h.write('ustar\0',257); h.write('00',263); h.write([...h].reduce((a,b)=>a+b,0).toString(8).padStart(6,'0')+'\0 ',148);
   return Buffer.concat([h,content,Buffer.alloc((512-content.length%512)%512),Buffer.alloc(1024)]);
@@ -56,7 +59,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
       const p = new URL(req.url).pathname;
       if (p === '/v2/' || p === '/v2') return new Response(null,{headers:{'Docker-Distribution-Api-Version':'registry/2.0'}});
       if (p.startsWith('/v2/fixture/image/manifests/')) { const key = p.split('/').pop(); const body = key === 'latest' ? tag : key === 'bad' || key === 'tamper' || key === 'containerd' || key === 'concurrent' || key === 'restart' || key === 'cleanup' || key === 'cleanup-bad' || key === 'timeout' ? index : key === 'empty' || key === sha(emptyManifest) ? emptyManifest : key === 'foreign' ? foreign : key === sha(index) ? index : key === sha(first.manifest) ? first.manifest : key === sha(second.manifest) ? second.manifest : undefined; if (!body) return new Response(null,{status:404}); const media = JSON.parse(body.toString()).mediaType; return new Response(req.method === 'HEAD' ? null : body,{headers:{'Content-Type':media,'Content-Length':String(body.length),'Docker-Content-Digest':sha(body)}}); }
-      if (p.startsWith('/v2/fixture/image/blobs/')) { const b=blobs.get(p.split('/').pop()!); return b ? new Response(req.method === 'HEAD' ? null : b,{headers:{'Content-Length':String(b.length),'Docker-Content-Digest':sha(b)}}) : new Response(null,{status:404}); }
+      if (p.startsWith('/v2/fixture/image/blobs/')) { const b=blobs.get(p.split('/').pop()!); return b ? new Response(req.method === 'HEAD' ? null : new Uint8Array(b),{headers:{'Content-Length':String(b.length),'Docker-Content-Digest':sha(b)}}) : new Response(null,{status:404}); }
       return new Response(null,{status:404});
     }});
     const registry = `127.0.0.1:${server.port}`;
@@ -64,11 +67,11 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     const source = `${registry}/fixture/image:latest`;
     let sawFinding = false;
     const scanner = async (_kind:'fs'|'image', path:string) => {
-      const report = await exec([join(deps,'usr/bin/trivy'),'--config=','--cache-dir',join(deps,'trivy-cache'),'image','--input',path,'--scanners','secret','--offline-scan','--skip-db-update','--skip-java-db-update','--format','json','--secret-config='],{HOME:dir,PATH:'/usr/bin:/bin',LANG:'C'});
+      const report = await exec([trivyBin,'--config=','--cache-dir',trivyCache,'image','--input',path,'--scanners','secret','--offline-scan','--skip-db-update','--skip-java-db-update','--format','json','--secret-config='],{HOME:dir,PATH:'/usr/bin:/bin',LANG:'C'});
       const signals = interpretTrivy(report); sawFinding = signals.some(s=>s.code === 'secret-found'); return signals;
     };
     const wrapper = join(dir,'skopeo');
-    await writeFile(wrapper, `#!/bin/sh\n\"${join(deps,'usr/bin/skopeo')}\" --debug \"$@\" 2>>\"${join(dir,'skopeo.log')}\"\n`);
+    await writeFile(wrapper, `#!/bin/sh\n\"${skopeoBin}\" --debug \"$@\" 2>>\"${join(dir,'skopeo.log')}\"\n`);
     await chmod(wrapper,0o700);
     const adapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner});
     await expect(adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
@@ -76,7 +79,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     const allowFile = join(dir,'allow-policy.json');
     await writeFile(allowFile,JSON.stringify({default:[{type:'insecureAcceptAnything'}]}));
     const changingSkopeo = join(dir,'changing-skopeo');
-    await writeFile(changingSkopeo,`#!/bin/sh\ncp "${allowFile}" "${policyFile}"\nexec "${join(deps,'usr/bin/skopeo')}" "$@"\n`);
+    await writeFile(changingSkopeo,`#!/bin/sh\ncp "${allowFile}" "${policyFile}"\nexec "${skopeoBin}" "$@"\n`);
     await chmod(changingSkopeo,0o700);
     const changingAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:changingSkopeo,certDir:dir,scanner});
     await expect(changingAdapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
@@ -100,7 +103,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     await expect(adapter({kind:'oci',source,cwd:dir,platform:'linux/amd64'},new AbortController().signal)).rejects.toThrow();
     await writeFile(scopedPolicy,JSON.stringify({default:[{type:'reject'}],transports:{docker:{[registry]:[{type:'insecureAcceptAnything'}]}}}));
     const foreignStage = await adapter({kind:'oci',source:`${registry}/fixture/image:foreign`,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
-    try { expect((await foreignStage.inspect()).some(s => s.code === 'integrity-mismatch')).toBe(true); } finally { await foreignStage.dispose(); }
+    try { expect((await foreignStage.inspect(new AbortController().signal)).some(s => s.code === 'integrity-mismatch')).toBe(true); } finally { await foreignStage.dispose(); }
     let staged;
     try { staged = await adapter({kind:'oci',source:`${source}@${sha(index)}`,cwd:dir,platform:'linux/amd64'},new AbortController().signal); }
     catch (e) { throw new Error(`${e}: ${await readFile(join(dir,'skopeo.log'),'utf8')}`); }
@@ -117,7 +120,7 @@ test.skipIf(!host)('TLS multi-platform image is scanned before digest-pinned pub
     expect((result[0].RepoDigests ?? []).some((d:string) => d.includes('/staged/image@'))).toBe(false);
     tag = index;
     const timeoutSource = `${registry}/fixture/image:timeout`;
-    const timeoutAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner:async (_kind,_path,signal) => { const {promise,resolve} = Promise.withResolvers<void>(); signal.addEventListener('abort',resolve,{once:true}); if (signal.aborted) resolve(); await promise; throw new Error('timeout'); }});
+    const timeoutAdapter = ociAdapter({trustedGitOrigins:[],trustedRegistries:[registry],binaries:{},reputation:{enabled:false,privateOrigins:[]}},{skopeo:wrapper,certDir:dir,scanner:async (_kind,_path,signal) => { const {promise,resolve} = Promise.withResolvers<void>(); signal.addEventListener('abort',() => resolve(),{once:true}); if (signal.aborted) resolve(); await promise; throw new Error('timeout'); }});
     const timeoutStage = await timeoutAdapter({kind:'oci',source:timeoutSource,cwd:dir,platform:'linux/amd64'},new AbortController().signal);
     let confirmed = false;
     const timed = await admitWithTimeouts(async () => timeoutStage,{kind:'oci',source:timeoutSource,cwd:dir,platform:'linux/amd64'},{id:'timeout',confirm:async (_artifact,reasons) => { confirmed = true; expect(reasons).toContain('inspection-unavailable'); return false; }},async () => {},{phaseMs:1000,confirmMs:1000});

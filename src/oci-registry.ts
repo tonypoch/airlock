@@ -48,7 +48,7 @@ export async function startStagedRegistry(stageDir:string, ref:{digest:string; m
     const stream = createReadStream(join(snapshot,digest.slice(7)));
     stream.once('close',() => { active--; });
     stream.on('error',() => {});
-    return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>,{headers});
+    return new Response(Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>,{headers});
   }});
   const close = () => { signal.removeEventListener('abort', close); server.stop(true); void rm(snapshot,{recursive:true,force:true}); };
   signal.addEventListener('abort', close, {once:true});

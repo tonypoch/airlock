@@ -2,6 +2,7 @@
   "name": "airlock",
   "version": "0.1.0",
   "description": "Artifact admission control and quarantine plugin for OMP, Pi, Claude Code, Codex CLI, OpenCode, Antigravity, and Hermes Agent: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tonypoch/airlock.git"
@@ -29,7 +30,10 @@
     "trivy"
   ],
   "files": [
+    "LICENSE",
     "README.md",
+    "SECURITY.md",
+    "examples",
     "plugin.json",
     "hooks.json",
     "mcp_config.json",
@@ -54,10 +58,15 @@
     ]
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "tree-sitter": "^0.25.1",
     "tree-sitter-bash": "^0.25.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
   }
 }

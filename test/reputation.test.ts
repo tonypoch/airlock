@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readSealedSecret, reputationKey } from '../src/reputation';
-import { binaryAdapter } from '../src/binary';
+import { binaryAdapter, type Fetcher } from '../src/binary';
 import { admit } from '../src/admission';
 import { loadPolicy, type Policy } from '../src/config';
 
@@ -52,7 +52,7 @@ test('encrypted secret authorizes a hash-only lookup without leaking the key int
   const p = policy();
   let requested = '';
   const key = await reputationKey(p, source, async name => name === 'virustotal' ? 'fixture-vt-key' : undefined);
-  const fetcher:typeof fetch = (async (input, init) => {
+  const fetcher:Fetcher = async (input, init) => {
     if (String(input).startsWith('https://www.virustotal.com/')) {
       requested = String(input);
       expect(new Headers(init?.headers).get('x-apikey')).toBe('fixture-vt-key');
@@ -60,7 +60,7 @@ test('encrypted secret authorizes a hash-only lookup without leaking the key int
       return Response.json({data:{attributes:{last_analysis_stats:{malicious:0,suspicious:0,harmless:1}}}});
     }
     return new Response(bytes);
-  }) as typeof fetch;
+  };
   const destination = join(dir, 'out');
   const result = await admit(binaryAdapter(p, {fetch:fetcher, vtApiKey:key}), {kind:'binary',source,cwd:dir,destination}, {id:'sealed',confirm:async () => false}, async () => {});
   expect(result.status).toBe('published');
@@ -77,7 +77,7 @@ test('missing or locked secrets require confirmation and never fall back to an e
       const p = policy();
       const key = await reputationKey(p, source, async () => {if (unavailable === 'locked') throw new Error('private vault error'); return undefined;});
       expect(key).toBeUndefined();
-      const fetcher:typeof fetch = (async input => {if (String(input).includes('virustotal.com')) throw new Error('unexpected reputation request'); return new Response(bytes);}) as typeof fetch;
+      const fetcher:Fetcher = async input => {if (String(input).includes('virustotal.com')) throw new Error('unexpected reputation request'); return new Response(bytes);};
       const destination = join(dir, unavailable);
       const result = await admit(binaryAdapter(p, {fetch:fetcher,vtApiKey:key}), {kind:'binary',source,cwd:dir,destination}, {id:unavailable,confirm:async () => false}, async () => {});
       expect(result.status).toBe('denied'); expect(result.reasons).toContain('reputation-unavailable');
@@ -118,7 +118,7 @@ test('cancellation while the credential vault is pending cannot publish', async 
   const {promise:started, resolve:start} = Promise.withResolvers<void>();
   const destination = join(dir, 'cancelled');
   const pending = admit(binaryAdapter(p, {
-    fetch:(async () => new Response(bytes)) as typeof fetch,
+    fetch:async () => new Response(bytes),
     vtApiKey:async () => {start(); return new Promise<string>(() => {});},
   }), {kind:'binary',source,cwd:dir,destination}, {id:'cancel-vault',signal:controller.signal,confirm:async () => true}, async () => {});
   await started;

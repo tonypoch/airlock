@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Run tests
+        run: bun test
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Lint and typecheck Hermes Python plugin
+        run: |
+          uvx ruff check .hermes-plugin/__init__.py
+          uvx ty check .hermes-plugin/__init__.py
+
+      - name: Validate plugin manifests and version sync
+        run: |
+          python3 - <<'EOF'
+          import json, os
+
+          manifests = [
+              "package.json",
+              "tsconfig.json",
+              "plugin.json",
+              "hooks.json",
+              "mcp_config.json",
+              ".mcp.json",
+              ".claude-plugin/plugin.json",
+              "hooks/hooks.json",
+              ".codex-plugin/plugin.json",
+              ".codex-plugin/mcp-servers.json",
+              ".codex/hooks.json",
+              "examples/policy.json",
+              "release-please-config.json",
+              ".release-please-manifest.json",
+          ]
+          for path in manifests:
+              with open(path, encoding="utf-8") as fh:
+                  json.load(fh)
+
+          version = json.load(open("package.json", encoding="utf-8"))["version"]
+          assert json.load(open(".release-please-manifest.json", encoding="utf-8"))["."] == version
+          for path in ("plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+              assert json.load(open(path, encoding="utf-8"))["version"] == version, f"Version mismatch in {path}"
+          hermes_yaml = open(".hermes-plugin/plugin.yaml", encoding="utf-8").read()
+          assert f'version: "{version}"' in hermes_yaml, "Version mismatch in .hermes-plugin/plugin.yaml"
+          print(f"All {len(manifests)} JSON files valid; manifests synced at v{version}.")
+          EOF

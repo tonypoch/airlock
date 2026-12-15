@@ -1,0 +1,20 @@
+{
+  "trustedGitOrigins": [
+    "https://github.com"
+  ],
+  "trustedRegistries": [
+    "ghcr.io"
+  ],
+  "binaries": {
+    "https://downloads.example.com/tool": {
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "private": true
+    }
+  },
+  "reputation": {
+    "enabled": false,
+    "privateOrigins": [
+      "https://downloads.example.com"
+    ]
+  }
+}

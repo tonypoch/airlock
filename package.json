@@ -1,6 +1,6 @@
 {
   "name": "airlock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Artifact admission control and quarantine plugin for OMP, Pi, Claude Code, Codex CLI, OpenCode, Antigravity, and Hermes Agent: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
   "license": "MIT",
   "repository": {

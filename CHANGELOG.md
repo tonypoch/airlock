@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/tonypoch/airlock/compare/v0.1.1...v0.1.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* accept unquoted YAML version in CI manifest check ([d157e2d](https://github.com/tonypoch/airlock/commit/d157e2d7ecf6304c78d899aaae130ada9fcc58c5))
+
 ## [0.1.1](https://github.com/tonypoch/airlock/compare/v0.1.0...v0.1.1) (2026-12-19)
 
 

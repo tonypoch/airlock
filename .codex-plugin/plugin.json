@@ -1,6 +1,6 @@
 {
   "name": "airlock",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Artifact admission control and quarantine plugin: stages, inspects, and verifies Git repositories, OCI images, and binaries before publication.",
   "homepage": "https://github.com/tonypoch/airlock#readme",
   "repository": "https://github.com/tonypoch/airlock",

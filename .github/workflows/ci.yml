@@ -38,7 +38,7 @@ jobs:
       - name: Validate plugin manifests and version sync
         run: |
           python3 - <<'EOF'
-          import json, os
+          import json, os, re
 
           manifests = [
               "package.json",
@@ -65,6 +65,6 @@ jobs:
           for path in ("plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
               assert json.load(open(path, encoding="utf-8"))["version"] == version, f"Version mismatch in {path}"
           hermes_yaml = open(".hermes-plugin/plugin.yaml", encoding="utf-8").read()
-          assert f'version: "{version}"' in hermes_yaml, "Version mismatch in .hermes-plugin/plugin.yaml"
+          assert re.search(rf'^version:\s*["\']?{re.escape(version)}["\']?\s*$', hermes_yaml, re.MULTILINE), "Version mismatch in .hermes-plugin/plugin.yaml"
           print(f"All {len(manifests)} JSON files valid; manifests synced at v{version}.")
           EOF
